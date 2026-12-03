@@ -187,6 +187,31 @@ export interface LogEntry {
 
 export type DecryptionSource = 'none' | 'umekit' | 'console' | 'local-rsa';
 
+export type NetworkSource =
+  | 'vm-service'
+  | 'console'
+  | 'umekit'
+  | 'cdp'
+  | 'node-hook'
+  | 'proxy';
+
+export interface NetworkCaptureState {
+  channels: NetworkSource[];
+  vmConnected: boolean;
+  cdpConnected: boolean;
+  cdpPort?: number;
+  cdpUrl?: string;
+  nodeHookActive: boolean;
+  proxyActive: boolean;
+  proxyHost?: string;
+  proxyPort?: number;
+  proxyHttpsMitm?: boolean;
+  caCertPath?: string;
+  deviceProxyConfigured?: boolean;
+  deviceCertInstalled?: boolean;
+  systemProxyEnabled?: boolean;
+}
+
 export interface CryptoKeyStatus {
   configured: boolean;
   bitSize?: number;
@@ -208,7 +233,7 @@ export interface NetworkEntrySummary {
   startTimeMs: number;
   state: 'pending' | 'completed' | 'error';
   error?: string;
-  source: 'vm-service' | 'console' | 'umekit';
+  source: NetworkSource;
   hasEncryptedHeader?: boolean;
   decryptionSource?: DecryptionSource;
   isEncryptedWireOnly?: boolean;
@@ -245,6 +270,7 @@ export interface SessionSummary {
   appId?: string;
   vmServiceUri?: string;
   vmConnected: boolean;
+  networkCapture?: NetworkCaptureState;
   devServerUrl?: string;
   logCount: number;
   errorCount: number;

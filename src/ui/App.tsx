@@ -15,6 +15,7 @@ import type {
   MaintenanceTaskSummary,
   NetworkEntryDetail,
   NetworkEntrySummary,
+  NetworkSource,
   PackageJobSummary,
   PollStateResult,
   ProjectEntry,
@@ -36,6 +37,7 @@ import {
   IconFlunnerLogo,
   IconFolder,
   IconGitBranch,
+  IconHelp,
   IconKey,
   IconLayers,
   IconLock,
@@ -63,6 +65,7 @@ import {
   formatCombinedModelContext,
   type PendingContextItem,
 } from './errorContext';
+import { NetworkGuide } from './NetworkGuide';
 import { PackagePanel } from './PackagePanel';
 import { WorktreePopover } from './WorktreePopover';
 import { BranchPopover } from './BranchPopover';
@@ -73,6 +76,14 @@ type TabKey = 'console' | 'network' | 'package' | 'git' | 'tasks';
 type NetDetailTab = 'overview' | 'headers' | 'request' | 'response';
 
 const SIDEBAR_DEFAULT_WIDTH = 238;
+const NETWORK_SOURCE_LABELS: Record<NetworkSource, string> = {
+  'vm-service': 'Dart VM Service',
+  umekit: 'UmeKit',
+  cdp: 'Browser CDP',
+  'node-hook': 'Node Hook',
+  proxy: 'Local Proxy',
+  console: 'Console Log',
+};
 const SIDEBAR_MIN_WIDTH = 180;
 const SIDEBAR_MAX_WIDTH = 480;
 const SIDEBAR_COMPACT_THRESHOLD = 218;
@@ -241,8 +252,10 @@ export function AppView() {
   const [netDetailTab, setNetDetailTab] = useState<NetDetailTab>('response');
   const [payloadViewMode, setPayloadViewMode] = useState<'plain' | 'wire'>('plain');
   const [manualVmUri, setManualVmUri] = useState('');
+  const [manualCdpEndpoint, setManualCdpEndpoint] = useState('');
   const [cryptoKeyStatus, setCryptoKeyStatus] = useState<CryptoKeyStatus>({ configured: false });
   const [showRsaPanel, setShowRsaPanel] = useState(false);
+  const [showNetGuide, setShowNetGuide] = useState(false);
   const [rsaKeyInput, setRsaKeyInput] = useState('');
   const netListRef = useRef<HTMLDivElement | null>(null);
 
@@ -1341,6 +1354,44 @@ export function AppView() {
     });
     if (res?.message) showToast(res.message);
     if (res?.ok) setManualVmUri('');
+  };
+
+  const handleNetworkCaptureAction = async (
+    action:
+      | 'launch_cdp'
+      | 'attach_cdp'
+      | 'detach_cdp'
+      | 'start_proxy'
+      | 'stop_proxy'
+      | 'android_adb_on'
+      | 'android_adb_off'
+      | 'ios_sim_ca'
+      | 'mac_proxy_on'
+      | 'mac_proxy_off'
+      | 'reveal_ca',
+    extra: Record<string, unknown> = {},
+  ) => {
+    if (!activeSession) return;
+    setBusyAction(`net:${action}`);
+    try {
+      const res = await callTool<{ ok?: boolean; message?: string; session?: SessionSummary }>(
+        'app_configure_network_capture',
+        {
+          sessionId: activeSession.id,
+          action,
+          ...extra,
+        },
+      );
+      if (res?.session) {
+        setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
+      }
+      if (res?.message) showToast(res.message);
+      if (res?.ok && action === 'attach_cdp') {
+        setManualCdpEndpoint('');
+      }
+    } finally {
+      setBusyAction('');
+    }
   };
 
   const copyViaExecCommand = (text: string): boolean => {
@@ -2490,17 +2541,32 @@ export function AppView() {
               </button>
             )}
 
-            {activeSession?.vmConnected && (
-              <button
-                type="button"
-                className="status-pill-link"
-                onClick={() => setActiveTab('network')}
-                title="点击查看实时网络抓包"
-              >
-                <span className="status-dot running" />
-                <span>VM Service 已连接</span>
-              </button>
-            )}
+            {activeSession &&
+              (activeSession.vmConnected ||
+                activeSession.networkCapture?.cdpConnected ||
+                activeSession.networkCapture?.proxyActive ||
+                activeSession.networkCapture?.nodeHookActive) && (
+                <button
+                  type="button"
+                  className="status-pill-link"
+                  onClick={() => setActiveTab('network')}
+                  title="点击查看实时网络抓包"
+                >
+                  <span className="status-dot running" />
+                  <span>
+                    {[
+                      activeSession.vmConnected ? 'VM Service' : '',
+                      activeSession.networkCapture?.cdpConnected ? 'CDP' : '',
+                      activeSession.networkCapture?.nodeHookActive ? 'Node Hook' : '',
+                      activeSession.networkCapture?.proxyActive
+                        ? `代理 :${activeSession.networkCapture.proxyPort}`
+                        : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </button>
+              )}
 
             {canUpdateContext && pendingContextItems.length > 0 && (
               <div
@@ -2630,9 +2696,11 @@ export function AppView() {
                   type="button"
                   className="btn btn-sm"
                   disabled={!activeSession}
-                  onClick={() =>
-                    activeSession && void callTool('app_clear_logs', { sessionId: activeSession.id })
-                  }
+                  onClick={() => {
+                    if (!activeSession) return;
+                    setLogs([]);
+                    void callTool('app_clear_logs', { sessionId: activeSession.id });
+                  }}
                 >
                   <IconTrash size={12} />
                   <span>清空</span>
@@ -2756,12 +2824,12 @@ export function AppView() {
                 />
               </div>
 
-              {activeSession && (
+              {activeSession && activeSession.kind === 'flutter' && (
                 <div className="toolbar-group">
                   <span style={{ color: 'var(--text-3)', fontSize: 11.5 }}>VM Service:</span>
                   <input
                     className="search-input no-icon"
-                    style={{ width: 185, height: 26 }}
+                    style={{ width: 175, height: 26 }}
                     placeholder="ws://127.0.0.1:57123/ws"
                     value={manualVmUri}
                     onChange={(e) => setManualVmUri(e.target.value)}
@@ -2778,11 +2846,120 @@ export function AppView() {
                 </div>
               )}
 
+              {activeSession && activeSession.kind === 'web' && (
+                <div className="toolbar-group">
+                  {activeSession.networkCapture?.cdpConnected ? (
+                    <button
+                      type="button"
+                      className="btn btn-stop btn-sm"
+                      disabled={busyAction === 'net:detach_cdp'}
+                      onClick={() => void handleNetworkCaptureAction('detach_cdp')}
+                      title="断开浏览器 CDP 抓包连接"
+                    >
+                      <span className="status-dot running" />
+                      <span>断开 CDP ({activeSession.networkCapture.cdpPort || 'WS'})</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-accent btn-sm"
+                        disabled={busyAction === 'net:launch_cdp'}
+                        onClick={() =>
+                          void handleNetworkCaptureAction('launch_cdp', {
+                            url: activeSession.devServerUrl,
+                          })
+                        }
+                        title="启动独立调试浏览器并免证书抓取全部 Fetch/XHR/HTTPS 请求"
+                      >
+                        <IconRadio size={12} />
+                        <span>{busyAction === 'net:launch_cdp' ? '启动中...' : '调试浏览器抓包'}</span>
+                      </button>
+                      <input
+                        className="search-input no-icon"
+                        style={{ width: 120, height: 26 }}
+                        placeholder="CDP 端口 (9222)"
+                        value={manualCdpEndpoint}
+                        onChange={(e) => setManualCdpEndpoint(e.target.value)}
+                        onKeyDown={(e) =>
+                          e.key === 'Enter' &&
+                          manualCdpEndpoint.trim() &&
+                          void handleNetworkCaptureAction('attach_cdp', { url: manualCdpEndpoint.trim() })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!manualCdpEndpoint.trim() || busyAction === 'net:attach_cdp'}
+                        onClick={() =>
+                          void handleNetworkCaptureAction('attach_cdp', { url: manualCdpEndpoint.trim() })
+                        }
+                      >
+                        附着
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {activeSession && (
+                <div className="toolbar-group">
+                  {activeSession.networkCapture?.proxyActive ? (
+                    <button
+                      type="button"
+                      className="btn btn-stop btn-sm"
+                      disabled={busyAction === 'net:stop_proxy'}
+                      onClick={() => void handleNetworkCaptureAction('stop_proxy')}
+                      title="停止本地 HTTP/HTTPS 抓包代理并自动还原设备/系统代理"
+                    >
+                      <span className="status-dot running" />
+                      <span>停止代理 :{activeSession.networkCapture.proxyPort}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={activeSession.kind === 'android' || activeSession.kind === 'ios' ? 'btn btn-accent btn-sm' : 'btn btn-sm'}
+                      disabled={busyAction === 'net:start_proxy'}
+                      onClick={() =>
+                        void handleNetworkCaptureAction('start_proxy', {
+                          httpsMitm: true,
+                          configureAndroidAdb: activeSession.kind === 'android',
+                          installIosSimCa: activeSession.kind === 'ios',
+                        })
+                      }
+                      title="启动本地 HTTP/HTTPS MITM 抓包代理（Android 将自动配置 ADB 代理，iOS 模拟器将自动安装 CA 证书，停止时自动还原）"
+                    >
+                      <IconRadio size={12} />
+                      <span>{busyAction === 'net:start_proxy' ? '启动中...' : '开启代理抓包'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <button
                   type="button"
+                  className={`btn btn-sm ${showNetGuide ? 'btn-accent' : ''}`}
+                  onClick={() => {
+                    setShowNetGuide((v) => {
+                      if (!v) setShowRsaPanel(false);
+                      return !v;
+                    });
+                  }}
+                  title="查看当前平台（iOS 真机/模拟器、Android、Web、Flutter）抓包操作指引"
+                >
+                  <IconHelp size={12} />
+                  <span>使用指引</span>
+                </button>
+                <button
+                  type="button"
                   className={`btn btn-sm ${showRsaPanel ? 'btn-accent' : ''}`}
-                  onClick={() => setShowRsaPanel((v) => !v)}
+                  onClick={() => {
+                    setShowRsaPanel((v) => {
+                      if (!v) setShowNetGuide(false);
+                      return !v;
+                    });
+                  }}
                   title={
                     cryptoKeyStatus.configured
                       ? `已启用本地 RSA-${cryptoKeyStatus.bitSize} 解密（来源：${cryptoKeyStatus.source === 'flunner-native' ? '原生 Flunner' : '插件'}）`
@@ -2874,30 +3051,170 @@ export function AppView() {
               </div>
             )}
 
+            {showNetGuide && (
+              <NetworkGuide
+                mode="drawer"
+                activeSession={activeSession}
+                selectedKind={selectedTarget?.kind}
+                activeDevice={devices.find((d) => d.id === (activeSession?.deviceId || selectedDeviceId))}
+                busyAction={busyAction}
+                onAction={(action, extra) => void handleNetworkCaptureAction(action, extra)}
+                onCopy={handleCopyText}
+                onOpenRsa={() => {
+                  setShowNetGuide(false);
+                  setShowRsaPanel(true);
+                }}
+                onClose={() => setShowNetGuide(false)}
+              />
+            )}
+
+            {activeSession?.networkCapture?.proxyActive && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  padding: '6px 12px',
+                  fontSize: 11.5,
+                  borderBottom: '1px solid var(--border-subtle)',
+                  background: 'var(--surface-sidebar)',
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 550 }}>
+                  <span className="status-dot running" />
+                  <span>本地代理</span>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    handleCopyText(
+                      `http://127.0.0.1:${activeSession.networkCapture?.proxyPort}`,
+                      '本机代理地址',
+                    )
+                  }
+                  title="点击复制本机代理地址"
+                >
+                  <IconCopy size={11} />
+                  <span>127.0.0.1:{activeSession.networkCapture.proxyPort}</span>
+                </button>
+                {activeSession.networkCapture.proxyHost &&
+                  activeSession.networkCapture.proxyHost !== '127.0.0.1' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        handleCopyText(
+                          `http://${activeSession.networkCapture?.proxyHost}:${activeSession.networkCapture?.proxyPort}`,
+                          '局域网代理地址',
+                        )
+                      }
+                      title="点击复制局域网代理地址（适用于真机 Wi-Fi 代理）"
+                    >
+                      <IconCopy size={11} />
+                      <span>
+                        局域网 {activeSession.networkCapture.proxyHost}:{activeSession.networkCapture.proxyPort}
+                      </span>
+                    </button>
+                  )}
+                {(activeSession.kind === 'android' || activeSession.kind === 'flutter') && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${activeSession.networkCapture.deviceProxyConfigured ? 'btn-accent' : ''}`}
+                    disabled={busyAction.startsWith('net:android_adb')}
+                    onClick={() =>
+                      void handleNetworkCaptureAction(
+                        activeSession.networkCapture?.deviceProxyConfigured ? 'android_adb_off' : 'android_adb_on',
+                      )
+                    }
+                    title="通过 adb reverse + settings put global http_proxy 自动转发 Android 流量，停止时自动还原"
+                  >
+                    <span>
+                      {activeSession.networkCapture.deviceProxyConfigured ? 'ADB 代理已开启' : '配置 ADB 代理'}
+                    </span>
+                  </button>
+                )}
+                {(activeSession.kind === 'ios' || activeSession.kind === 'flutter') && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${activeSession.networkCapture.deviceCertInstalled ? 'btn-accent' : ''}`}
+                    disabled={busyAction === 'net:ios_sim_ca'}
+                    onClick={() => void handleNetworkCaptureAction('ios_sim_ca')}
+                    title="向当前 iOS 模拟器自动安装并信任 Flunner CA 根证书以解密 HTTPS"
+                  >
+                    <span>
+                      {activeSession.networkCapture.deviceCertInstalled ? '模拟器 CA 已信任' : '安装模拟器 CA'}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`btn btn-sm ${activeSession.networkCapture.systemProxyEnabled ? 'btn-accent' : ''}`}
+                  disabled={busyAction.startsWith('net:mac_proxy')}
+                  onClick={() =>
+                    void handleNetworkCaptureAction(
+                      activeSession.networkCapture?.systemProxyEnabled ? 'mac_proxy_off' : 'mac_proxy_on',
+                    )
+                  }
+                  title="临时开启 macOS 系统代理（iOS 模拟器共用宿主机网络，关闭代理或停止会话时自动还原）"
+                >
+                  <span>
+                    {activeSession.networkCapture.systemProxyEnabled ? 'macOS 代理已开启' : '开启 macOS 代理'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleNetworkCaptureAction('reveal_ca')}
+                  title="在 Finder 中显示 Flunner CA 根证书（供真机或浏览器手动安装信任）"
+                >
+                  <span>CA 证书</span>
+                </button>
+              </div>
+            )}
+
             {!activeSession ? (
               <div className="empty-state">
                 <div className="empty-card">
                   <IconRadio size={32} />
                   <div className="empty-title">
-                    {selectedTarget ? `${selectedTarget.label} · 暂无运行会话` : 'Dart VM Service 实时网络抓包'}
+                    {selectedTarget ? `${selectedTarget.label} · 暂无运行会话` : '全平台实时网络抓包'}
                   </div>
                   <span className="empty-meta">
                     {selectedTarget?.kind === 'flutter'
-                      ? '运行该 Flutter 项目后自动接入 Dart VM Service，并启用 UmeKit / 控制台日志 / 本地 RSA 三路明文解密。'
-                      : '控制台与网络抓包严格按当前激活项目隔离显示；运行项目或切回正在运行的 Flutter 会话即可查看。'}
+                      ? '运行 Flutter 后自动接入 Dart VM Service，并启用 UmeKit / 日志融合 / 本地 RSA 解密，也可叠加本地代理。'
+                      : selectedTarget?.kind === 'web'
+                        ? '运行 Web 后自动开启 Node HTTP/Fetch 抓包；还支持一键打开调试浏览器 (CDP) 或本地代理免配置抓包。'
+                        : selectedTarget?.kind === 'android'
+                          ? '运行 Android 后自动解析 logcat 网络日志（OkHttp / [HTTP]），并支持一键开启 ADB 本地 HTTP/HTTPS 代理。'
+                          : selectedTarget?.kind === 'ios'
+                            ? '运行 iOS 后自动解析控制台网络日志，并支持一键开启本地代理与 iOS 模拟器 CA 证书自动信任。'
+                            : '支持 Flutter / Web / Android / iOS 全平台实时网络抓包与本地 RSA 自动解密；运行项目后即可查看。'}
                   </span>
-                  {selectedTarget && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 2 }}>
+                    {selectedTarget && (
+                      <button
+                        type="button"
+                        className="btn btn-run"
+                        onClick={handleRun}
+                        disabled={Boolean(busyAction)}
+                        style={{ height: 32, padding: '0 18px' }}
+                      >
+                        <IconPlay size={11} />
+                        <span>立即运行 {selectedTarget.label}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="btn btn-run"
-                      onClick={handleRun}
-                      disabled={Boolean(busyAction)}
-                      style={{ height: 32, padding: '0 18px', marginTop: 2 }}
+                      className="btn"
+                      onClick={() => setShowNetGuide(true)}
+                      style={{ height: 32, padding: '0 14px' }}
                     >
-                      <IconPlay size={11} />
-                      <span>立即运行 {selectedTarget.label}</span>
+                      <IconHelp size={12} />
+                      <span>查看抓包指引</span>
                     </button>
-                  )}
+                  </div>
                 </div>
               </div>
             ) : (
@@ -2917,9 +3234,17 @@ export function AppView() {
                         <span>
                           {activeSession.vmConnected
                             ? '已连接 Dart VM Service，等待应用发起 HTTP 请求...'
-                            : activeSession.kind === 'flutter'
-                              ? '等待 Dart VM Service 就绪，或手动填入 VM URI 挂载'
-                              : '当前仅 Flutter (Dart VM Service) 自动抓包，也可粘贴 Dart VM URI 外挂'}
+                            : activeSession.networkCapture?.cdpConnected
+                              ? '已连接浏览器 CDP 与 Node Hook，等待页面或服务端发起请求...'
+                              : activeSession.networkCapture?.proxyActive
+                                ? `本地抓包代理运行中（:${activeSession.networkCapture.proxyPort}），等待应用发起请求...`
+                                : activeSession.kind === 'flutter'
+                                  ? '等待 Dart VM Service 就绪，也可手动挂载 VM URI 或开启本地代理'
+                                  : activeSession.kind === 'web'
+                                    ? '已自动开启 Node 服务端抓包；点击上方「调试浏览器抓包」可免证书抓取浏览器全部请求'
+                                    : activeSession.kind === 'android'
+                                      ? '已自动监听 logcat（OkHttp / [HTTP]）；点击上方「开启代理抓包」可一键配置 ADB 代理捕获全部流量'
+                                      : '已自动监听控制台网络日志；点击上方「开启代理抓包」并信任模拟器 CA / 开启系统代理即可捕获全部流量'}
                         </span>
                       </div>
                     ) : (
@@ -2977,9 +3302,25 @@ export function AppView() {
 
                 <div className="net-detail">
                   {!selectedNetDetail ? (
-                    <div className="empty-state">
-                      <span>点击左侧请求查看详情、格式化 JSON 与 cURL</span>
-                    </div>
+                    visibleNetwork.length === 0 ? (
+                      <NetworkGuide
+                        mode="inline"
+                        activeSession={activeSession}
+                        selectedKind={selectedTarget?.kind}
+                        activeDevice={devices.find((d) => d.id === (activeSession.deviceId || selectedDeviceId))}
+                        busyAction={busyAction}
+                        onAction={(action, extra) => void handleNetworkCaptureAction(action, extra)}
+                        onCopy={handleCopyText}
+                        onOpenRsa={() => {
+                          setShowNetGuide(false);
+                          setShowRsaPanel(true);
+                        }}
+                      />
+                    ) : (
+                      <div className="empty-state">
+                        <span>点击左侧请求查看详情、格式化 JSON 与 cURL</span>
+                      </div>
+                    )
                   ) : (
                     <>
                       <div className="detail-tabs-bar">
@@ -3056,6 +3397,10 @@ export function AppView() {
                               <span className="kv-v">{formatBytes(selectedNetDetail.responseSize)}</span>
                               <span className="kv-k">Content-Type</span>
                               <span className="kv-v">{selectedNetDetail.contentType || '-'}</span>
+                              <span className="kv-k">Source</span>
+                              <span className="kv-v">
+                                {NETWORK_SOURCE_LABELS[selectedNetDetail.source] || selectedNetDetail.source}
+                              </span>
                               {selectedNetDetail.error && (
                                 <>
                                   <span className="kv-k">Error</span>

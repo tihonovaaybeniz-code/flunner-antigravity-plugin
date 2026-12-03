@@ -410,6 +410,16 @@ export function IconAlertTriangle({ size = 13 }: IconProps) {
   );
 }
 
+export function IconHelp({ size = 12 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="8" cy="8" r="6" />
+      <path d="M6.2 6.2a1.85 1.85 0 0 1 3.55.65c0 1.2-1.75 1.5-1.75 2.5" />
+      <circle cx="8" cy="11.6" r="0.65" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 export function IconApkBadge({ size = 28 }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true">

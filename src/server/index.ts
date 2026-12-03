@@ -75,12 +75,12 @@ async function main(): Promise<void> {
   const { dataDir, uiHtmlPath } = parseCliArgs(process.argv.slice(2));
   const stateStore = new PluginStateStore(dataDir);
   const rsaKeyStore = new RsaKeyStore(dataDir);
-  const runner = new RunnerManager(rsaKeyStore);
+  const runner = new RunnerManager(rsaKeyStore, dataDir);
   const packager = new PackageManagerRunner();
 
   const server = new McpServer({
     name: 'flunner-workbench',
-    version: '0.1.0',
+    version: '0.2.0',
   });
 
   // 1. Register single-file HTML MCP App resource
@@ -452,7 +452,8 @@ async function main(): Promise<void> {
     'list_network_requests',
     {
       title: 'List Network Requests',
-      description: 'List captured HTTP requests from a Flutter session Dart VM Service.',
+      description:
+        'List captured HTTP/HTTPS requests from any session (Flutter VM Service/UmeKit, Web CDP/Node Hook, Android/iOS console logs, or Local MITM Proxy).',
       inputSchema: {
         sessionId: z.string().describe('Session ID.'),
         search: z.string().optional(),
@@ -530,6 +531,67 @@ async function main(): Promise<void> {
     async (args) => {
       const res = runner.detachVmService(args.sessionId);
       return asTextResult(res.message, res, !res.ok);
+    },
+  );
+
+  server.registerTool(
+    'configure_network_capture',
+    {
+      title: 'Configure Multi-Platform Network Capture',
+      description:
+        'Start/stop multi-platform network capture channels for any session: Web Browser CDP (launch or attach), Local HTTP/HTTPS MITM Proxy, Android ADB proxy, iOS Simulator CA cert, or macOS system proxy.',
+      inputSchema: {
+        sessionId: z.string().describe('Target runtime session ID.'),
+        action: z.enum([
+          'launch_cdp',
+          'attach_cdp',
+          'detach_cdp',
+          'start_proxy',
+          'stop_proxy',
+          'android_adb_on',
+          'android_adb_off',
+          'ios_sim_ca',
+          'mac_proxy_on',
+          'mac_proxy_off',
+          'reveal_ca',
+        ]),
+        url: z.string().optional().describe('Optional URL for launch_cdp or endpoint/port for attach_cdp.'),
+        port: z.number().int().min(1).max(65535).optional().describe('Optional local proxy port.'),
+        httpsMitm: z.boolean().optional().describe('Enable HTTPS MITM decryption for start_proxy (default true).'),
+        configureAndroidAdb: z.boolean().optional(),
+        installIosSimCa: z.boolean().optional(),
+        enableMacSystemProxy: z.boolean().optional(),
+      },
+    },
+    async (args) => {
+      let res: { ok: boolean; message: string; [k: string]: unknown };
+      switch (args.action) {
+        case 'launch_cdp':
+          res = await runner.launchWebCdp(args.sessionId, args.url);
+          break;
+        case 'attach_cdp':
+          res = await runner.attachWebCdp(args.sessionId, args.url || '9222');
+          break;
+        case 'detach_cdp':
+          res = runner.detachWebCdp(args.sessionId);
+          break;
+        case 'start_proxy':
+          res = await runner.startNetworkProxy(args.sessionId, {
+            port: args.port,
+            httpsMitm: args.httpsMitm,
+            configureAndroidAdb: args.configureAndroidAdb,
+            installIosSimCa: args.installIosSimCa,
+            enableMacSystemProxy: args.enableMacSystemProxy,
+          });
+          break;
+        case 'stop_proxy':
+          res = await runner.stopNetworkProxy(args.sessionId);
+          break;
+        default:
+          res = await runner.configureProxyDevice(args.sessionId, args.action);
+          break;
+      }
+      return asTextResult(res.message, { ...res, session: runner.getSessionSummary(args.sessionId) }, !res.ok);
     },
   );
 
@@ -1482,6 +1544,66 @@ async function main(): Promise<void> {
       }
       const overview = await getGitRepoOverview(target, args.worktreePath);
       return asTextResult(res.message, { ...res, overview });
+    },
+  );
+
+  server.registerTool(
+    'app_configure_network_capture',
+    {
+      title: 'App Configure Network Capture',
+      inputSchema: {
+        sessionId: z.string(),
+        action: z.enum([
+          'launch_cdp',
+          'attach_cdp',
+          'detach_cdp',
+          'start_proxy',
+          'stop_proxy',
+          'android_adb_on',
+          'android_adb_off',
+          'ios_sim_ca',
+          'mac_proxy_on',
+          'mac_proxy_off',
+          'reveal_ca',
+        ]),
+        url: z.string().optional(),
+        port: z.number().int().min(1).max(65535).optional(),
+        httpsMitm: z.boolean().optional(),
+        configureAndroidAdb: z.boolean().optional(),
+        installIosSimCa: z.boolean().optional(),
+        enableMacSystemProxy: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      let res: { ok: boolean; message: string; [k: string]: unknown };
+      switch (args.action) {
+        case 'launch_cdp':
+          res = await runner.launchWebCdp(args.sessionId, args.url);
+          break;
+        case 'attach_cdp':
+          res = await runner.attachWebCdp(args.sessionId, args.url || '9222');
+          break;
+        case 'detach_cdp':
+          res = runner.detachWebCdp(args.sessionId);
+          break;
+        case 'start_proxy':
+          res = await runner.startNetworkProxy(args.sessionId, {
+            port: args.port,
+            httpsMitm: args.httpsMitm,
+            configureAndroidAdb: args.configureAndroidAdb,
+            installIosSimCa: args.installIosSimCa,
+            enableMacSystemProxy: args.enableMacSystemProxy,
+          });
+          break;
+        case 'stop_proxy':
+          res = await runner.stopNetworkProxy(args.sessionId);
+          break;
+        default:
+          res = await runner.configureProxyDevice(args.sessionId, args.action);
+          break;
+      }
+      return asTextResult(res.message, { ...res, session: runner.getSessionSummary(args.sessionId) }, !res.ok);
     },
   );
 

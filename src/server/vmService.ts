@@ -3,7 +3,27 @@ import type {
   DecryptionSource,
   NetworkEntryDetail,
   NetworkEntrySummary,
+  NetworkSource,
 } from '../shared/types.js';
+
+export interface ExternalNetworkEvent {
+  id: string;
+  source: Exclude<NetworkSource, 'vm-service' | 'console' | 'umekit'>;
+  method: string;
+  url: string;
+  startTimeMs?: number;
+  statusCode?: number;
+  durationMs?: number;
+  responseSize?: number;
+  contentType?: string;
+  state?: 'pending' | 'completed' | 'error';
+  error?: string;
+  requestHeaders?: Record<string, unknown>;
+  responseHeaders?: Record<string, unknown>;
+  requestBody?: string;
+  responseBody?: string;
+  responseImageDataUrl?: string;
+}
 import {
   ConsoleHttpLogParser,
   decryptPayloadsWithRsa,
@@ -308,13 +328,108 @@ export class VmServiceInspector {
   }
 
   /**
-   * Channel 2: Feed console log lines (`[HTTP]` or `TalkerDioLogger`) for live plaintext fusion.
+   * Channel 2: Feed console log lines (`[HTTP]`, `TalkerDioLogger`, `OkHttp`, etc.) for live plaintext fusion & capture.
    */
   ingestConsoleLine(line: string): void {
     const events = this.consoleParser.ingest(line);
     for (const ev of events) {
       this.applyConsoleEvent(ev);
     }
+  }
+
+  /**
+   * Channel 4: Ingest HTTP/HTTPS requests captured by Web CDP, Node Hook, or Local MITM Proxy.
+   */
+  ingestExternalRequest(ev: ExternalNetworkEvent): void {
+    const compositeId = `${ev.source}::${ev.id}`;
+    const existing = this.entriesById.get(compositeId);
+    const method = (ev.method || existing?.method || 'GET').toUpperCase();
+    const url = ev.url || existing?.url || '';
+    if (!url) return;
+
+    const { host, path } = parseUrlParts(url);
+    const reqHeaders = ev.requestHeaders ?? existing?.requestHeaders;
+    const resHeaders = ev.responseHeaders ?? existing?.responseHeaders;
+    const contentType =
+      ev.contentType ||
+      getHeaderValue(resHeaders, 'content-type') ||
+      existing?.contentType;
+
+    const truncateBody = (s?: string): string | undefined => {
+      if (s === undefined) return undefined;
+      if (s.length > MAX_BODY_CHARS) {
+        return `${s.slice(0, MAX_BODY_CHARS)}\n... [truncated ${s.length - MAX_BODY_CHARS} chars]`;
+      }
+      return s;
+    };
+
+    const nextReqBody = truncateBody(ev.requestBody);
+    const nextResBody = truncateBody(ev.responseBody);
+
+    const entry: NetworkEntryDetail = existing
+      ? {
+          ...existing,
+          method,
+          url,
+          path,
+          host,
+          statusCode: ev.statusCode ?? existing.statusCode,
+          durationMs: ev.durationMs ?? existing.durationMs,
+          responseSize: ev.responseSize ?? existing.responseSize,
+          contentType,
+          state:
+            ev.state ??
+            (ev.error
+              ? 'error'
+              : ev.statusCode !== undefined
+                ? 'completed'
+                : existing.state),
+          error: ev.error ?? existing.error,
+          requestHeaders: reqHeaders,
+          responseHeaders: resHeaders,
+          wireRequestBody: nextReqBody ?? existing.wireRequestBody,
+          wireResponseBody: nextResBody ?? existing.wireResponseBody,
+          responseImageDataUrl: ev.responseImageDataUrl ?? existing.responseImageDataUrl,
+        }
+      : {
+          seq: ++this.seqCounter,
+          id: compositeId,
+          method,
+          url,
+          path,
+          host,
+          startTimeMs: ev.startTimeMs ?? Date.now(),
+          statusCode: ev.statusCode,
+          durationMs: ev.durationMs,
+          responseSize: ev.responseSize,
+          contentType,
+          state:
+            ev.state ??
+            (ev.error
+              ? 'error'
+              : ev.statusCode !== undefined
+                ? 'completed'
+                : 'pending'),
+          error: ev.error,
+          source: ev.source,
+          requestHeaders: reqHeaders,
+          responseHeaders: resHeaders,
+          wireRequestBody: nextReqBody,
+          wireResponseBody: nextResBody,
+          responseImageDataUrl: ev.responseImageDataUrl,
+          decryptionSource: 'none',
+          curl: buildCurlCommand({
+            method,
+            url,
+            requestHeaders: reqHeaders,
+            requestBody: nextReqBody,
+          }),
+        };
+
+    this.upsertEntry(entry);
+    this.tryApplyLocalRsa(entry);
+    this.refreshEffectiveFields(entry);
+    entry.seq = ++this.seqCounter;
   }
 
   /**
@@ -545,9 +660,11 @@ export class VmServiceInspector {
       this.upsertEntry(entry);
     }
 
-    if (ev.type === 'requestBody' && ev.body) {
-      this.applyPlaintextFusion(entry, 'console', ev.body, undefined);
+    if (ev.type === 'requestBody') {
+      if (ev.headers && !entry.requestHeaders) entry.requestHeaders = ev.headers;
+      if (ev.body) this.applyPlaintextFusion(entry, 'console', ev.body, undefined);
     } else if (ev.type === 'responseCompleted') {
+      if (ev.headers && !entry.responseHeaders) entry.responseHeaders = ev.headers;
       if (ev.statusCode !== undefined && entry.statusCode === undefined) entry.statusCode = ev.statusCode;
       if (ev.durationMs !== undefined && entry.durationMs === undefined) entry.durationMs = ev.durationMs;
       entry.state = 'completed';
@@ -555,6 +672,7 @@ export class VmServiceInspector {
         this.applyPlaintextFusion(entry, 'console', undefined, ev.body);
       }
     } else if (ev.type === 'responseFailed') {
+      if (ev.headers && !entry.responseHeaders) entry.responseHeaders = ev.headers;
       if (ev.statusCode !== undefined && entry.statusCode === undefined) entry.statusCode = ev.statusCode;
       if (ev.durationMs !== undefined && entry.durationMs === undefined) entry.durationMs = ev.durationMs;
       entry.error = entry.error || ev.reason;

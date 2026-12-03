@@ -292,14 +292,15 @@ export class RsaKeyStore {
 // ============================================================================
 
 export type ConsoleHttpEvent =
-  | { type: 'requestStarted'; method: string; url: string }
-  | { type: 'requestBody'; method: string; url: string; body?: string }
+  | { type: 'requestStarted'; method: string; url: string; headers?: Record<string, unknown> }
+  | { type: 'requestBody'; method: string; url: string; headers?: Record<string, unknown>; body?: string }
   | {
       type: 'responseCompleted';
       method: string;
       url: string;
       statusCode?: number;
       durationMs?: number;
+      headers?: Record<string, unknown>;
       body?: string;
     }
   | {
@@ -309,6 +310,7 @@ export type ConsoleHttpEvent =
       statusCode?: number;
       durationMs?: number;
       reason: string;
+      headers?: Record<string, unknown>;
       body?: string;
     };
 
@@ -339,10 +341,24 @@ function scanJsonBalance(line: string, st: JsonScanState): void {
   }
 }
 
-function stripFlutterPrefix(line: string): string {
+function stripPlatformLogPrefix(line: string): string {
   const trimmed = line.replace(/\r?\n$/, '');
   const leadingTrim = trimmed.trimStart();
   if (leadingTrim.startsWith('[HTTP]')) return leadingTrim;
+
+  // Android `adb logcat -v threadtime`: `12-03 10:30:01.123  1234  5678 I TagName : message`
+  const logcatMatch = /^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+[VDIWEF]\s+[^:]+:\s?(.*)$/.exec(trimmed);
+  if (logcatMatch) {
+    return logcatMatch[1];
+  }
+
+  // iOS NSLog / os_log: `2026-12-03 10:30:01.123456+0800 AppName[1234:5678] message`
+  const iosLogMatch = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+(?:[+-]\d{4})?\s+\S+\[\d+:\d+\]\s?(.*)$/.exec(trimmed);
+  if (iosLogMatch) {
+    return iosLogMatch[1];
+  }
+
+  // Flutter Android/iOS prefix: `I/flutter (12345): message` or `flutter: message`
   const flutterIdx = trimmed.indexOf('flutter');
   if (flutterIdx >= 0) {
     const head = trimmed.slice(0, flutterIdx);
@@ -358,7 +374,7 @@ function stripFlutterPrefix(line: string): string {
 }
 
 function extractHttpTagPayload(line: string): string | null {
-  const stripped = stripFlutterPrefix(line);
+  const stripped = stripPlatformLogPrefix(line);
   if (stripped.startsWith('[HTTP] ')) return stripped.slice(7);
   if (stripped === '[HTTP]') return '';
   return null;
@@ -401,16 +417,29 @@ interface TalkerPending {
   dataLines: string[];
 }
 
+interface OkHttpPending {
+  direction: 'req' | 'res';
+  method: string;
+  url: string;
+  statusCode?: number;
+  durationMs?: number;
+  inBody: boolean;
+  headers: Record<string, string>;
+  bodyLines: string[];
+}
+
 export class ConsoleHttpLogParser {
   private chunkBuffer: { total: number; parts: Map<number, string> } | null = null;
   private pendingHeader: PendingHttpHeader | null = null;
   private bodyAcc: BodyAcc | null = null;
   private talkerPending: TalkerPending | null = null;
+  private okHttpPending: OkHttpPending | null = null;
+  private lastOkHttpReq: { method: string; url: string } | null = null;
 
   ingest(line: string): ConsoleHttpEvent[] {
     const httpPayload = extractHttpTagPayload(line);
     if (httpPayload !== null) {
-      const events = this.flushTalker();
+      const events = [...this.flushTalker(), ...this.flushOkHttp()];
       const chunk = this.parseChunkPrefix(httpPayload);
       if (chunk) {
         if (chunk.index === 1 || this.chunkBuffer?.total !== chunk.total) {
@@ -440,6 +469,9 @@ export class ConsoleHttpLogParser {
       return events;
     }
 
+    const okEvents = this.ingestOkHttpLine(line);
+    if (okEvents !== null) return okEvents;
+
     return this.ingestTalkerLine(line);
   }
 
@@ -456,6 +488,7 @@ export class ConsoleHttpLogParser {
       events.push(...this.finalizeHeaderWithoutBody(h));
     }
     events.push(...this.flushTalker());
+    events.push(...this.flushOkHttp());
     return events;
   }
 
@@ -657,7 +690,7 @@ export class ConsoleHttpLogParser {
   }
 
   private normalizeTalkerLine(line: string): string {
-    let cleaned = stripFlutterPrefix(line);
+    let cleaned = stripPlatformLogPrefix(line);
     if (cleaned.startsWith('│ ')) cleaned = cleaned.slice(2);
     else if (cleaned.startsWith('│')) cleaned = cleaned.slice(1);
     else if (cleaned.startsWith('┌') || cleaned.startsWith('└') || cleaned.startsWith('├')) {
@@ -757,6 +790,138 @@ export class ConsoleHttpLogParser {
       return [];
     }
     return [];
+  }
+
+  private ingestOkHttpLine(line: string): ConsoleHttpEvent[] | null {
+    const stripped = stripPlatformLogPrefix(line).trim();
+    if (!stripped) {
+      if (this.okHttpPending && !this.okHttpPending.inBody) {
+        this.okHttpPending.inBody = true;
+        return [];
+      }
+      return null;
+    }
+
+    // Request start: `--> POST https://api.example.com/v1/user http/1.1`
+    const reqStart = /^-->\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?:\/\/\S+)/i.exec(stripped);
+    if (reqStart) {
+      const events = this.flushOkHttp();
+      const method = reqStart[1].toUpperCase();
+      const url = reqStart[2];
+      this.lastOkHttpReq = { method, url };
+      this.okHttpPending = {
+        direction: 'req',
+        method,
+        url,
+        inBody: false,
+        headers: {},
+        bodyLines: [],
+      };
+      events.push({ type: 'requestStarted', method, url });
+      return events;
+    }
+
+    // Request end: `--> END POST (123-byte body)`
+    if (this.okHttpPending?.direction === 'req' && /^-->\s+END\b/i.test(stripped)) {
+      return this.flushOkHttp();
+    }
+
+    // Response start: `<-- 200 OK https://api.example.com/v1/user (123ms)` or `<-- 200 https://... (123ms)`
+    const resStart = /^<--\s+(\d{3})\s+(?:[^h\s]+\s+)?(https?:\/\/\S+)(?:\s+\((\d+)ms[^)]*\))?/i.exec(stripped);
+    if (resStart) {
+      const events = this.flushOkHttp();
+      const statusCode = Number(resStart[1]);
+      const url = resStart[2];
+      const durationMs = resStart[3] ? Number(resStart[3]) : undefined;
+      const method =
+        this.lastOkHttpReq && this.lastOkHttpReq.url === url ? this.lastOkHttpReq.method : 'GET';
+      this.okHttpPending = {
+        direction: 'res',
+        method,
+        url,
+        statusCode,
+        durationMs,
+        inBody: false,
+        headers: {},
+        bodyLines: [],
+      };
+      return events;
+    }
+
+    // Response failed: `<-- HTTP FAILED: java.io.IOException: ...`
+    const resFail = /^<--\s+HTTP\s+FAILED:\s*(.+)$/i.exec(stripped);
+    if (resFail) {
+      const events = this.flushOkHttp();
+      if (this.lastOkHttpReq) {
+        events.push({
+          type: 'responseFailed',
+          method: this.lastOkHttpReq.method,
+          url: this.lastOkHttpReq.url,
+          reason: resFail[1].trim(),
+        });
+      }
+      return events;
+    }
+
+    // Response end: `<-- END HTTP (456-byte body)`
+    if (this.okHttpPending?.direction === 'res' && /^<--\s+END\s+HTTP\b/i.test(stripped)) {
+      return this.flushOkHttp();
+    }
+
+    if (!this.okHttpPending) return null;
+
+    const p = this.okHttpPending;
+    if (!p.inBody) {
+      const hdrMatch = /^([A-Za-z0-9-]+):\s*(.*)$/.exec(stripped);
+      if (hdrMatch) {
+        p.headers[hdrMatch[1]] = hdrMatch[2];
+        return [];
+      }
+      // Body started directly without blank line (some logcat wrappers drop empty lines)
+      if (stripped.startsWith('{') || stripped.startsWith('[') || stripped.startsWith('<')) {
+        p.inBody = true;
+        p.bodyLines.push(stripped);
+        return [];
+      }
+      return [];
+    }
+
+    p.bodyLines.push(stripped);
+    return [];
+  }
+
+  private flushOkHttp(): ConsoleHttpEvent[] {
+    if (!this.okHttpPending) return [];
+    const p = this.okHttpPending;
+    this.okHttpPending = null;
+    const joined = p.bodyLines.join('\n').trim();
+    const body = joined ? prettyJsonIfPossible(joined) : undefined;
+    const headers = Object.keys(p.headers).length > 0 ? p.headers : undefined;
+
+    if (p.direction === 'req') {
+      if (!body && !headers) return [];
+      return [
+        {
+          type: 'requestBody',
+          method: p.method,
+          url: p.url,
+          headers,
+          body,
+        },
+      ];
+    }
+
+    return [
+      {
+        type: 'responseCompleted',
+        method: p.method,
+        url: p.url,
+        statusCode: p.statusCode,
+        durationMs: p.durationMs,
+        headers,
+        body,
+      },
+    ];
   }
 
   private flushTalker(): ConsoleHttpEvent[] {

@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   LaunchConfig,
@@ -589,6 +589,165 @@ export function resolveEffectiveTargetPath(target: RunnableTarget, worktreePath?
   return canonWt;
 }
 
+function collectWorkspaceXcodeProjects(workspacePath: string): string[] {
+  const dataFile = join(workspacePath, 'contents.xcworkspacedata');
+  if (!existsSync(dataFile)) return [];
+  try {
+    const content = readFileSync(dataFile, 'utf8');
+    const baseDir = dirname(workspacePath);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const re = /location\s*=\s*"(?:group|container|self):([^"]+\.xcodeproj)"/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) {
+      const rel = m[1].trim();
+      if (!rel || /(?:^|\/)Pods\.xcodeproj$/i.test(rel) || /(?:^|\/)Pods\//i.test(rel)) continue;
+      const abs = resolve(baseDir, rel);
+      if (!seen.has(abs) && existsSync(abs)) {
+        seen.add(abs);
+        out.push(abs);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function collectAppSchemesFromContainer(
+  containerPath: string,
+  sharedAppSchemes: Set<string>,
+  userAppSchemes: Set<string>,
+): void {
+  const isAppSchemeXml = (xml: string): boolean => {
+    const launchMatch = xml.match(/<LaunchAction[\s\S]*?<\/LaunchAction>/i);
+    if (launchMatch) {
+      const runnable = launchMatch[0].match(
+        /<BuildableProductRunnable[\s\S]*?BuildableName\s*=\s*"([^"]+)"/i,
+      );
+      if (runnable?.[1]) {
+        return runnable[1].toLowerCase().endsWith('.app');
+      }
+    }
+    const buildEntryRe =
+      /<BuildActionEntry[^>]*buildForRunning\s*=\s*"YES"[\s\S]*?<\/BuildActionEntry>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = buildEntryRe.exec(xml)) !== null) {
+      const nameMatch = m[0].match(/BuildableName\s*=\s*"([^"]+)"/i);
+      if (nameMatch?.[1]?.toLowerCase().endsWith('.app')) return true;
+    }
+    return false;
+  };
+
+  const scanDir = (dir: string, out: Set<string>) => {
+    for (const file of safeReadDir(dir)) {
+      if (!file.endsWith('.xcscheme')) continue;
+      try {
+        const xml = readFileSync(join(dir, file), 'utf8');
+        if (isAppSchemeXml(xml)) {
+          out.add(file.slice(0, -'.xcscheme'.length).toLowerCase());
+        }
+      } catch {
+        // ignore unreadable scheme files
+      }
+    }
+  };
+
+  scanDir(join(containerPath, 'xcshareddata', 'xcschemes'), sharedAppSchemes);
+  const userDataDir = join(containerPath, 'xcuserdata');
+  for (const userEntry of safeReadDir(userDataDir)) {
+    if (!userEntry.endsWith('.xcuserdatad')) continue;
+    scanDir(join(userDataDir, userEntry, 'xcschemes'), userAppSchemes);
+  }
+}
+
+function collectPbxprojTargetTypes(
+  xcodeprojPath: string,
+  appTargets: Set<string>,
+  nonAppTargets: Set<string>,
+): void {
+  const pbxPath = join(xcodeprojPath, 'project.pbxproj');
+  if (!existsSync(pbxPath)) return;
+  try {
+    const raw = readFileSync(pbxPath, 'utf8');
+    const secStart = raw.indexOf('/* Begin PBXNativeTarget section */');
+    const secEnd = raw.indexOf('/* End PBXNativeTarget section */');
+    const section =
+      secStart !== -1 && secEnd > secStart ? raw.slice(secStart, secEnd) : raw;
+
+    const blockRe = /isa\s*=\s*PBXNativeTarget;[\s\S]*?\n\t\t\};/g;
+    let m: RegExpExecArray | null;
+    while ((m = blockRe.exec(section)) !== null) {
+      const block = m[0];
+      const typeMatch = block.match(/productType\s*=\s*"([^"]+)"\s*;/);
+      if (!typeMatch) continue;
+      const productType = typeMatch[1];
+      const nameMatch = block.match(/\bname\s*=\s*(?:"([^"]+)"|([^;\s]+))\s*;/);
+      const productNameMatch = block.match(/\bproductName\s*=\s*(?:"([^"]+)"|([^;\s]+))\s*;/);
+      const name = (nameMatch?.[1] || nameMatch?.[2] || '').trim();
+      const productName = (productNameMatch?.[1] || productNameMatch?.[2] || '').trim();
+
+      const dest =
+        productType === 'com.apple.product-type.application' ? appTargets : nonAppTargets;
+      if (name && !name.includes('$(')) dest.add(name.toLowerCase());
+      if (productName && !productName.includes('$(')) dest.add(productName.toLowerCase());
+    }
+  } catch {
+    // ignore malformed pbxproj
+  }
+}
+
+const NON_APP_SCHEME_RE =
+  /(?:^pods-|tests?$|uitests?$|widget(?:extension)?$|extension$|notificationservice$|shareextension$|intents?(?:ui)?$|watchkit|appclip$)/i;
+
+export function prioritizeIosAppSchemes(
+  schemes: string[],
+  target: Pick<RunnableTarget, 'iosWorkspace' | 'iosProject' | 'targetPath'>,
+): string[] {
+  if (schemes.length <= 1) return schemes;
+
+  const sharedAppSchemes = new Set<string>();
+  const userAppSchemes = new Set<string>();
+  const appTargets = new Set<string>();
+  const nonAppTargets = new Set<string>();
+  const projectBaseNames = new Set<string>();
+
+  const xcodeprojs = new Set<string>();
+  if (target.iosProject && existsSync(target.iosProject)) {
+    xcodeprojs.add(resolve(target.iosProject));
+    projectBaseNames.add(basename(target.iosProject, '.xcodeproj').toLowerCase());
+  }
+  if (target.iosWorkspace && existsSync(target.iosWorkspace)) {
+    projectBaseNames.add(basename(target.iosWorkspace, '.xcworkspace').toLowerCase());
+    collectAppSchemesFromContainer(target.iosWorkspace, sharedAppSchemes, userAppSchemes);
+    for (const p of collectWorkspaceXcodeProjects(target.iosWorkspace)) {
+      xcodeprojs.add(p);
+    }
+  }
+  for (const proj of xcodeprojs) {
+    collectAppSchemesFromContainer(proj, sharedAppSchemes, userAppSchemes);
+    collectPbxprojTargetTypes(proj, appTargets, nonAppTargets);
+  }
+
+  const score = (scheme: string): number => {
+    const lower = scheme.toLowerCase();
+    const isSharedApp = sharedAppSchemes.has(lower);
+    const isUserApp = userAppSchemes.has(lower);
+    const isAppTarget = appTargets.has(lower);
+    if (isSharedApp && isAppTarget) return 110;
+    if (isSharedApp) return 100;
+    if (isUserApp && isAppTarget) return 95;
+    if (isUserApp) return 90;
+    if (isAppTarget) return 80;
+    if (nonAppTargets.has(lower)) return -50;
+    if (NON_APP_SCHEME_RE.test(scheme)) return -30;
+    if (projectBaseNames.has(lower)) return 40;
+    return 0;
+  };
+
+  return [...schemes].sort((a, b) => score(b) - score(a));
+}
+
 export async function loadIosSchemes(target: Pick<RunnableTarget, 'iosWorkspace' | 'iosProject' | 'targetPath'>): Promise<string[]> {
   const cacheKey = target.iosWorkspace || target.iosProject || target.targetPath;
   const cached = iosSchemesCache.get(cacheKey);
@@ -614,8 +773,9 @@ export async function loadIosSchemes(target: Pick<RunnableTarget, 'iosWorkspace'
       env: getEnhancedEnv(),
     });
     const parsed = JSON.parse(stdout);
-    const schemes: string[] =
+    const rawSchemes: string[] =
       parsed?.workspace?.schemes || parsed?.project?.schemes || [];
+    const schemes = prioritizeIosAppSchemes(rawSchemes, target);
     iosSchemesCache.set(cacheKey, { ts: Date.now(), schemes });
     return schemes;
   } catch {

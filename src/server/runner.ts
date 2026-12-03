@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -7,8 +8,10 @@ import type {
   LogEntry,
   LogLevel,
   MaintenanceTaskSummary,
+  NetworkCaptureState,
   NetworkEntryDetail,
   NetworkEntrySummary,
+  NetworkSource,
   PollStateResult,
   ProjectKind,
   RunnableTarget,
@@ -29,7 +32,9 @@ import {
 } from './env.js';
 import { loadIosSchemes, resolveEffectiveTargetPath } from './projects.js';
 import type { RsaKeyStore } from './networkCrypto.js';
+import { LocalNetworkProxy, ProxyCaManager } from './networkProxy.js';
 import { VmServiceInspector } from './vmService.js';
+import { CdpNetworkInspector, NodeNetworkHookServer } from './webNetwork.js';
 
 const MAX_LOG_ENTRIES = 5000;
 
@@ -67,8 +72,12 @@ interface ManagedSession {
   stderrRemainder: string;
   logs: LogEntry[];
   logSeq: number;
+  logResetSeq: number;
   errorCount: number;
   vmInspector: VmServiceInspector;
+  nodeHook?: NodeNetworkHookServer;
+  cdpInspector?: CdpNetworkInspector;
+  proxy?: LocalNetworkProxy;
   stoppingForceCount: number;
 }
 
@@ -148,11 +157,19 @@ export class RunnerManager {
   private sessionSeq = 1;
   private maintenanceTasks = new Map<string, ManagedMaintenanceTask>();
   private maintenanceSeq = 1;
+  private readonly caManager: ProxyCaManager;
 
-  constructor(private readonly rsaKeyStore?: RsaKeyStore) {
+  constructor(
+    private readonly rsaKeyStore?: RsaKeyStore,
+    dataDir?: string,
+  ) {
+    this.caManager = new ProxyCaManager(dataDir || join(tmpdir(), 'flunner-data'));
     const cleanup = () => {
       for (const s of this.sessions.values()) {
         s.vmInspector.disconnect();
+        s.nodeHook?.stop();
+        s.cdpInspector?.disconnect();
+        void s.proxy?.stop();
         killProcessGroup(s.child, 'SIGTERM');
         killProcessGroup(s.auxChild, 'SIGTERM');
       }
@@ -269,7 +286,7 @@ export class RunnerManager {
       };
     }
 
-    const logsReset = sinceLogSeq > s.logSeq;
+    const logsReset = sinceLogSeq > s.logSeq || (sinceLogSeq > 0 && sinceLogSeq <= s.logResetSeq);
     const logs = logsReset
       ? s.logs
       : sinceLogSeq === 0
@@ -315,6 +332,7 @@ export class RunnerManager {
     s.logs = [];
     s.errorCount = 0;
     s.logSeq++;
+    s.logResetSeq = s.logSeq;
     this.appendLog(s, 'Logs cleared.', 'system');
     return true;
   }
@@ -375,6 +393,161 @@ export class RunnerManager {
     return { ok: true, message: 'Detached VM Service.' };
   }
 
+  async launchWebCdp(sessionId: string, url?: string): Promise<{ ok: boolean; message: string; port?: number }> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
+    const targetUrl = url?.trim() || s.devServerUrl || 'about:blank';
+    if (!s.cdpInspector) {
+      s.cdpInspector = new CdpNetworkInspector(
+        (ev) => s.vmInspector.ingestExternalRequest(ev),
+        (msg, level) => this.appendLog(s, msg, level || 'system'),
+      );
+    }
+    return s.cdpInspector.launchBrowserAndAttach(targetUrl);
+  }
+
+  async attachWebCdp(sessionId: string, endpoint: string): Promise<{ ok: boolean; message: string; port?: number }> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
+    if (!s.cdpInspector) {
+      s.cdpInspector = new CdpNetworkInspector(
+        (ev) => s.vmInspector.ingestExternalRequest(ev),
+        (msg, level) => this.appendLog(s, msg, level || 'system'),
+      );
+    }
+    try {
+      return await s.cdpInspector.attachToEndpoint(endpoint);
+    } catch (err) {
+      return { ok: false, message: `连接 CDP 失败：${(err as Error).message}` };
+    }
+  }
+
+  detachWebCdp(sessionId: string): { ok: boolean; message: string } {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
+    s.cdpInspector?.disconnect();
+    this.appendLog(s, 'Detached Browser CDP network inspector.', 'system');
+    return { ok: true, message: '已断开浏览器 CDP 抓包' };
+  }
+
+  async startNetworkProxy(
+    sessionId: string,
+    opts: {
+      port?: number;
+      httpsMitm?: boolean;
+      configureAndroidAdb?: boolean;
+      installIosSimCa?: boolean;
+      enableMacSystemProxy?: boolean;
+    } = {},
+  ): Promise<{ ok: boolean; message: string; capture?: NetworkCaptureState }> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
+
+    if (!s.proxy) {
+      s.proxy = new LocalNetworkProxy(
+        this.caManager,
+        (ev) => s.vmInspector.ingestExternalRequest(ev),
+        (msg, level) => this.appendLog(s, msg, level || 'system'),
+      );
+    }
+
+    try {
+      const info = await s.proxy.start({
+        port: opts.port,
+        httpsMitm: opts.httpsMitm !== false,
+      });
+
+      const notes: string[] = [
+        `本地抓包代理已启动：127.0.0.1:${info.port}（局域网：${info.lanHost}:${info.port}）`,
+      ];
+
+      if (opts.configureAndroidAdb) {
+        const serial = s.androidSerial || (s.device?.platform === 'android' ? s.device.serial || s.device.id : undefined);
+        const r = await s.proxy.configureAndroidAdbProxy(serial && !serial.startsWith('avd:') ? serial : undefined);
+        notes.push(r.message);
+      }
+
+      if (opts.installIosSimCa) {
+        const udid = s.iosSimUdid || (s.device?.platform === 'ios' && s.device.isEmulator ? s.device.udid || s.device.id : undefined);
+        if (udid) {
+          const r = await s.proxy.installIosSimulatorCa(udid);
+          notes.push(r.message);
+        }
+      }
+
+      if (opts.enableMacSystemProxy) {
+        const r = await s.proxy.enableMacSystemProxy();
+        notes.push(r.message);
+      }
+
+      return {
+        ok: true,
+        message: notes.join('；'),
+        capture: this.buildNetworkCaptureState(s),
+      };
+    } catch (err) {
+      return { ok: false, message: `启动抓包代理失败：${(err as Error).message}` };
+    }
+  }
+
+  async stopNetworkProxy(sessionId: string): Promise<{ ok: boolean; message: string; capture?: NetworkCaptureState }> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
+    if (s.proxy) {
+      await s.proxy.stop();
+    }
+    this.appendLog(s, 'Stopped local network proxy and restored device/system proxy settings.', 'system');
+    return {
+      ok: true,
+      message: '已停止本地抓包代理并自动还原代理设置',
+      capture: this.buildNetworkCaptureState(s),
+    };
+  }
+
+  async configureProxyDevice(
+    sessionId: string,
+    action: 'android_adb_on' | 'android_adb_off' | 'ios_sim_ca' | 'mac_proxy_on' | 'mac_proxy_off' | 'reveal_ca',
+  ): Promise<{ ok: boolean; message: string; capture?: NetworkCaptureState }> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
+
+    if (action === 'reveal_ca') {
+      const ca = await this.caManager.ensureCa();
+      if (!ca) return { ok: false, message: '无法生成 CA 证书（缺少 openssl）' };
+      await execFileAsync('open', ['-R', ca.certPath], { timeout: 5000, env: getEnhancedEnv() }).catch(() => {});
+      return { ok: true, message: `已在 Finder 中显示 CA 证书：${ca.certPath}`, capture: this.buildNetworkCaptureState(s) };
+    }
+
+    if (!s.proxy || !s.proxy.active) {
+      return { ok: false, message: '请先开启本地抓包代理' };
+    }
+
+    if (action === 'android_adb_on') {
+      const serial = s.androidSerial || (s.device?.platform === 'android' ? s.device.serial || s.device.id : undefined);
+      const res = await s.proxy.configureAndroidAdbProxy(serial && !serial.startsWith('avd:') ? serial : undefined);
+      return { ...res, capture: this.buildNetworkCaptureState(s) };
+    }
+    if (action === 'android_adb_off') {
+      await s.proxy.clearAndroidAdbProxy();
+      return { ok: true, message: '已清除 Android ADB 代理', capture: this.buildNetworkCaptureState(s) };
+    }
+    if (action === 'ios_sim_ca') {
+      const udid = s.iosSimUdid || (s.device?.platform === 'ios' && s.device.isEmulator ? s.device.udid || s.device.id : undefined);
+      if (!udid) return { ok: false, message: '当前会话未绑定 iOS 模拟器（真机请导出 CA 证书后在设置中信任）' };
+      const res = await s.proxy.installIosSimulatorCa(udid);
+      return { ...res, capture: this.buildNetworkCaptureState(s) };
+    }
+    if (action === 'mac_proxy_on') {
+      const res = await s.proxy.enableMacSystemProxy();
+      return { ...res, capture: this.buildNetworkCaptureState(s) };
+    }
+    if (action === 'mac_proxy_off') {
+      await s.proxy.disableMacSystemProxy();
+      return { ok: true, message: '已关闭 macOS 系统代理', capture: this.buildNetworkCaptureState(s) };
+    }
+    return { ok: false, message: `未知代理操作：${action}` };
+  }
+
   async run(options: RunOptions): Promise<SessionSummary> {
     const targetPath = resolveEffectiveTargetPath(options.target, options.worktreePath);
 
@@ -410,6 +583,7 @@ export class RunnerManager {
       stderrRemainder: '',
       logs: [],
       logSeq: 0,
+      logResetSeq: 0,
       errorCount: 0,
       vmInspector,
       stoppingForceCount: 0,
@@ -430,7 +604,7 @@ export class RunnerManager {
         this.startFlutterSession(sessionRef);
         break;
       case 'web':
-        this.startWebSession(sessionRef);
+        void this.startWebSession(sessionRef);
         break;
       case 'android':
         void this.startAndroidSession(sessionRef);
@@ -461,6 +635,11 @@ export class RunnerManager {
     if (!s) throw new Error(`Session not found: ${sessionId}`);
 
     s.vmInspector.disconnect();
+    s.nodeHook?.stop();
+    s.cdpInspector?.disconnect();
+    if (s.proxy) {
+      await s.proxy.stop().catch(() => {});
+    }
 
     if (s.status === 'stopped') return this.toSummary(s);
 
@@ -1011,7 +1190,7 @@ export class RunnerManager {
 
   // -------------------- Web Runner --------------------
 
-  private startWebSession(s: ManagedSession): void {
+  private async startWebSession(s: ManagedSession): Promise<void> {
     const pm = s.target.packageManager || 'npm';
     const cmd = findExecutable(pm) || pm;
     const defaultScript =
@@ -1023,12 +1202,26 @@ export class RunnerManager {
     const scriptName = s.configName || defaultScript;
     s.configName = scriptName;
 
+    const hookEnv: Record<string, string> = { FORCE_COLOR: '0' };
+    try {
+      const hook = new NodeNetworkHookServer((ev) => s.vmInspector.ingestExternalRequest(ev));
+      const { ingestUrl, token, hookPath } = await hook.start();
+      s.nodeHook = hook;
+      const existingNodeOpts = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : '';
+      hookEnv.NODE_OPTIONS = `${existingNodeOpts}--require ${hookPath}`;
+      hookEnv.FLUNNER_NET_INGEST_URL = ingestUrl;
+      hookEnv.FLUNNER_NET_TOKEN = token;
+      this.appendLog(s, 'Node HTTP/Fetch network capture hook enabled.', 'system');
+    } catch (err) {
+      this.appendLog(s, `Node network hook warning: ${(err as Error).message}`, 'warn');
+    }
+
     const args = ['run', scriptName, ...(s.extraArgs || [])];
     this.appendLog(s, `$ ${pm} ${args.join(' ')}`, 'command');
 
     const child = spawn(cmd, args, {
       cwd: s.targetPath,
-      env: getEnhancedEnv({ FORCE_COLOR: '0' }),
+      env: getEnhancedEnv(hookEnv),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -1055,18 +1248,23 @@ export class RunnerManager {
         }
         const { level, isHttp } = classifyLogLine(clean, isErr);
         this.appendLog(s, clean, level, isHttp);
+        s.vmInspector.ingestConsoleLine(clean);
       }
     };
 
     child.stdout?.on('data', (b: Buffer) => handleText(b.toString('utf-8'), false));
     child.stderr?.on('data', (b: Buffer) => handleText(b.toString('utf-8'), true));
     child.on('error', (err) => {
+      s.nodeHook?.stop();
       s.status = 'error';
       s.lastError = err.message;
       s.stoppedAt = Date.now();
       this.appendLog(s, `Failed to start Web script: ${err.message}`, 'error');
     });
     child.on('exit', (code, signal) => {
+      s.nodeHook?.stop();
+      s.cdpInspector?.disconnect();
+      void s.proxy?.stop();
       if (s.status !== 'stopping' && s.status !== 'stopped') {
         s.status = code === 0 ? 'stopped' : 'error';
         if (code !== 0) s.lastError = `Exited with code ${code ?? signal}`;
@@ -1199,10 +1397,13 @@ export class RunnerManager {
           : /\sW\s/.test(line)
             ? 'warn'
             : 'info';
-        this.appendLog(s, line, level);
+        const { isHttp } = classifyLogLine(line, level === 'error');
+        this.appendLog(s, line, level, isHttp);
+        s.vmInspector.ingestConsoleLine(line);
       }
     });
     logcat.on('exit', () => {
+      void s.proxy?.stop();
       if (s.status !== 'stopping' && s.status !== 'stopped') {
         s.status = 'stopped';
         s.stoppedAt = Date.now();
@@ -1272,7 +1473,12 @@ export class RunnerManager {
     }
 
     // 3. Build with xcodebuild
-    const derivedDir = join(tmpdir(), 'flunner-xcode-derived', encodeURIComponent(s.target.id));
+    const derivedKey = createHash('sha1')
+      .update(`${s.target.id}::${s.targetPath}`)
+      .digest('hex')
+      .slice(0, 16);
+    const derivedDir = join(tmpdir(), 'flunner-xcode-derived', `ios-${derivedKey}`);
+    mkdirSync(derivedDir, { recursive: true });
     const args: string[] = [];
     if (s.target.iosWorkspace) args.push('-workspace', s.target.iosWorkspace);
     else if (s.target.iosProject) args.push('-project', s.target.iosProject);
@@ -1391,13 +1597,15 @@ export class RunnerManager {
       const pipe = (b: Buffer, isErr: boolean) => {
         for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
           if (!line.trim()) continue;
-          const { level } = classifyLogLine(line, isErr);
-          this.appendLog(s, line, level);
+          const { level, isHttp } = classifyLogLine(line, isErr);
+          this.appendLog(s, line, level, isHttp);
+          s.vmInspector.ingestConsoleLine(line);
         }
       };
       runner.stdout?.on('data', (b) => pipe(b, false));
       runner.stderr?.on('data', (b) => pipe(b, true));
       runner.on('exit', (code) => {
+        void s.proxy?.stop();
         if (s.status !== 'stopping' && s.status !== 'stopped') {
           s.status = code === 0 ? 'stopped' : 'error';
         } else {
@@ -1424,15 +1632,22 @@ export class RunnerManager {
         s.child = runner;
         runner.stdout?.on('data', (b: Buffer) => {
           for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
-            if (line.trim()) this.appendLog(s, line, classifyLogLine(line, false).level);
+            if (!line.trim()) continue;
+            const { level, isHttp } = classifyLogLine(line, false);
+            this.appendLog(s, line, level, isHttp);
+            s.vmInspector.ingestConsoleLine(line);
           }
         });
         runner.stderr?.on('data', (b: Buffer) => {
           for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
-            if (line.trim()) this.appendLog(s, line, classifyLogLine(line, true).level);
+            if (!line.trim()) continue;
+            const { level, isHttp } = classifyLogLine(line, true);
+            this.appendLog(s, line, level, isHttp);
+            s.vmInspector.ingestConsoleLine(line);
           }
         });
         runner.on('exit', (code) => {
+          void s.proxy?.stop();
           s.status = 'stopped';
           s.stoppedAt = Date.now();
           this.appendLog(s, `iOS device process exited (code=${code ?? 'null'}).`, 'system');
@@ -1461,6 +1676,31 @@ export class RunnerManager {
     }
   }
 
+  private buildNetworkCaptureState(s: ManagedSession): NetworkCaptureState {
+    const channels: NetworkSource[] = ['console'];
+    if (s.vmInspector.connected) channels.unshift('vm-service');
+    if (s.nodeHook?.active) channels.push('node-hook');
+    if (s.cdpInspector?.connected) channels.push('cdp');
+    if (s.proxy?.active) channels.push('proxy');
+
+    return {
+      channels,
+      vmConnected: s.vmInspector.connected,
+      cdpConnected: Boolean(s.cdpInspector?.connected),
+      cdpPort: s.cdpInspector?.port,
+      cdpUrl: s.cdpInspector?.cdpUrl,
+      nodeHookActive: Boolean(s.nodeHook?.active),
+      proxyActive: Boolean(s.proxy?.active),
+      proxyHost: s.proxy?.active ? s.proxy.lanHost : undefined,
+      proxyPort: s.proxy?.active ? s.proxy.port : undefined,
+      proxyHttpsMitm: s.proxy?.active ? s.proxy.httpsMitm : undefined,
+      caCertPath: s.proxy?.caCertPath || (existsSync(this.caManager.getCertPath()) ? this.caManager.getCertPath() : undefined),
+      deviceProxyConfigured: Boolean(s.proxy?.deviceProxyConfigured),
+      deviceCertInstalled: Boolean(s.proxy?.deviceCertInstalled),
+      systemProxyEnabled: Boolean(s.proxy?.systemProxyEnabled),
+    };
+  }
+
   private toSummary(s: ManagedSession): SessionSummary {
     return {
       id: s.id,
@@ -1480,6 +1720,7 @@ export class RunnerManager {
       appId: s.appId,
       vmServiceUri: s.vmServiceUri,
       vmConnected: s.vmInspector.connected,
+      networkCapture: this.buildNetworkCaptureState(s),
       devServerUrl: s.devServerUrl,
       logCount: s.logs.length,
       errorCount: s.errorCount,
