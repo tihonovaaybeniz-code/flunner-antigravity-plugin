@@ -386,7 +386,7 @@ function killProcessGroup(child: ChildProcess | undefined, signal: NodeJS.Signal
   killProcessTree(child, signal, sync);
 }
 
-function scanArtifactsInDirs(rootPath: string, dirs: string[], startedAtMs: number): PackageArtifact[] {
+export function scanArtifactsInDirs(rootPath: string, dirs: string[], startedAtMs: number): PackageArtifact[] {
   const exts = new Set(['.apk', '.aab', '.ipa', '.dmg', '.zip', '.xcarchive', '.exe', '.msix']);
   const results: PackageArtifact[] = [];
   const seen = new Set<string>();

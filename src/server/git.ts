@@ -129,7 +129,7 @@ function unquoteGitPath(raw: string): string {
   return trimmed;
 }
 
-function parsePorcelainStatus(stdout: string): {
+export function parsePorcelainStatus(stdout: string): {
   changes: GitWorkingChange[];
   dirtyCount: number;
   stagedCount: number;
@@ -208,7 +208,7 @@ function parseDecorations(raw: string): GitCommitRef[] {
   return refs;
 }
 
-function parseCommitSummaryRecords(stdout: string): GitCommitSummary[] {
+export function parseCommitSummaryRecords(stdout: string): GitCommitSummary[] {
   const records = stdout.split(RECORD_SEP);
   const out: GitCommitSummary[] = [];
   for (const rec of records) {

@@ -8,6 +8,7 @@
     "build:ui": "vite build",
     "build": "npm run build:server && npm run build:ui",
     "deploy": "npm run build && node -e \"const fs=require('node:fs'),os=require('node:os'),path=require('node:path');const dest=path.join(os.homedir(),'.gemini','config','plugins','flunner');fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSync(path.dirname(dest),{recursive:true});fs.cpSync('plugin',dest,{recursive:true});console.log('Deployed Flunner to',dest);\"",
+    "test": "node scripts/test.mjs",
     "typecheck": "tsc --noEmit",
     "validate": "agy plugin validate --strict ./plugin"
   },

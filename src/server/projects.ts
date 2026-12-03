@@ -398,16 +398,16 @@ function canonicalPath(p: string): string {
   }
 }
 
-function normalizeForCompare(p: string): string {
+export function normalizeForCompare(p: string): string {
   const cleaned = resolve(p).replace(/[\\/]+$/, '');
   return IS_WINDOWS ? cleaned.toLowerCase() : cleaned;
 }
 
-function pathsEqual(a: string, b: string): boolean {
+export function pathsEqual(a: string, b: string): boolean {
   return normalizeForCompare(a) === normalizeForCompare(b);
 }
 
-function isPathInsideOrEqual(candidate: string, base: string): boolean {
+export function isPathInsideOrEqual(candidate: string, base: string): boolean {
   const normCandidate = normalizeForCompare(candidate);
   const normBase = normalizeForCompare(base);
   return normCandidate === normBase || normCandidate.startsWith(`${normBase}${sep}`);

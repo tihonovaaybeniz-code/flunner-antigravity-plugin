@@ -34,6 +34,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Run cross-platform unit tests
+        run: npm test
+
       - name: Build server & UI
         run: npm run build
 
