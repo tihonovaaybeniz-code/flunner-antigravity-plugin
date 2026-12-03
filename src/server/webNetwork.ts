@@ -1,11 +1,12 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import { findExecutable, IS_MAC, IS_WINDOWS, killProcessTree, spawnCommand } from './env.js';
 import type { ExternalNetworkEvent } from './vmService.js';
 
 const HOOK_SCRIPT_FILENAME = 'flunner-node-net-hook-v1.cjs';
@@ -442,18 +443,55 @@ interface CdpTargetSocket {
   requests: Map<string, CdpRequestMeta>;
 }
 
-const CHROMIUM_CANDIDATES = [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
-  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-  '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  '/Applications/Arc.app/Contents/MacOS/Arc',
-];
+function collectChromiumCandidates(): string[] {
+  if (IS_MAC) {
+    return [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Arc.app/Contents/MacOS/Arc',
+    ];
+  }
+  if (IS_WINDOWS) {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+    return [
+      join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(localAppData, 'Google', 'Chrome SxS', 'Application', 'chrome.exe'),
+      join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+      join(pf86, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+      join(localAppData, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+      join(localAppData, 'Chromium', 'Application', 'chrome.exe'),
+    ];
+  }
+  return [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/microsoft-edge',
+    '/usr/bin/brave-browser',
+  ];
+}
 
 export function findChromiumExecutable(): string | undefined {
-  for (const p of CHROMIUM_CANDIDATES) {
+  for (const p of collectChromiumCandidates()) {
     if (existsSync(p)) return p;
+  }
+  const pathNames = IS_WINDOWS
+    ? ['chrome', 'msedge', 'brave', 'chromium']
+    : ['google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge', 'brave-browser'];
+  for (const name of pathNames) {
+    const found = findExecutable(name);
+    if (found) return found;
   }
   return undefined;
 }
@@ -530,9 +568,10 @@ export class CdpNetworkInspector {
       targetUrl,
     ];
 
-    const child = spawn(chromeBin, launchArgs, {
+    const child = spawnCommand(chromeBin, launchArgs, {
       detached: true,
       stdio: 'ignore',
+      windowsHide: false,
     });
     this.browserChild = child;
     child.on('exit', () => {
@@ -653,12 +692,7 @@ export class CdpNetworkInspector {
     this.cdpUrl = undefined;
 
     if (this.browserChild) {
-      try {
-        if (this.browserChild.pid) process.kill(-this.browserChild.pid, 'SIGTERM');
-        else this.browserChild.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
+      killProcessTree(this.browserChild, 'SIGTERM');
       this.browserChild = null;
     }
 

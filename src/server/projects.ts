@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   LaunchConfig,
@@ -10,7 +10,15 @@ import type {
   WebScript,
   WorktreeInfo,
 } from '../shared/types.js';
-import { detectPackageManager, execFileAsync, findExecutable, getEnhancedEnv, resolveFlutterCommand } from './env.js';
+import {
+  detectPackageManager,
+  execCommandAsync,
+  findExecutable,
+  getEnhancedEnv,
+  IS_MAC,
+  IS_WINDOWS,
+  resolveFlutterCommand,
+} from './env.js';
 
 const SKIP_DIRS = new Set([
   'node_modules',
@@ -152,6 +160,8 @@ function isRunnableFlutterApp(dirPath: string, entrySet: Set<string>): boolean {
     entrySet.has('android') ||
     entrySet.has('ios') ||
     entrySet.has('macos') ||
+    entrySet.has('windows') ||
+    entrySet.has('linux') ||
     entrySet.has('web')
   ) {
     // Exclude Flutter plugin packages that declare `plugin:` in pubspec.yaml without an app entry
@@ -297,16 +307,17 @@ function detectTargetsInDir(
   }
 
   // 3. Android native detection (skip if this directory is a Flutter project root)
+  const hasGradleWrapper = entrySet.has('gradlew') || entrySet.has('gradlew.bat');
   if (
     !isFlutterHere &&
-    (entrySet.has('gradlew') ||
+    (hasGradleWrapper ||
       entrySet.has('settings.gradle') ||
       entrySet.has('settings.gradle.kts') ||
       (depth === 0 && (entrySet.has('build.gradle') || entrySet.has('build.gradle.kts'))))
   ) {
     const { modules, appId } = parseAndroidMetadata(dirPath);
     // Require gradlew or an Android module/appId to avoid plain gradle libraries without app target
-    if (entrySet.has('gradlew') || modules.length > 0 || appId) {
+    if (hasGradleWrapper || modules.length > 0 || appId) {
       out.push({
         id: `${projectId}::${dirPath}::android`,
         projectId,
@@ -367,7 +378,7 @@ function detectTargetsInDir(
     }
     if (isFlutterHere && (FLUTTER_PLATFORM_DIRS.has(name) || name === 'packages')) continue;
     // Skip gradle app sub-module inside an already detected Android root
-    if (!isFlutterHere && entrySet.has('gradlew') && (name === 'app' || name === 'gradle')) continue;
+    if (!isFlutterHere && hasGradleWrapper && (name === 'app' || name === 'gradle')) continue;
 
     const childPath = join(dirPath, name);
     try {
@@ -387,6 +398,21 @@ function canonicalPath(p: string): string {
   }
 }
 
+function normalizeForCompare(p: string): string {
+  const cleaned = resolve(p).replace(/[\\/]+$/, '');
+  return IS_WINDOWS ? cleaned.toLowerCase() : cleaned;
+}
+
+function pathsEqual(a: string, b: string): boolean {
+  return normalizeForCompare(a) === normalizeForCompare(b);
+}
+
+function isPathInsideOrEqual(candidate: string, base: string): boolean {
+  const normCandidate = normalizeForCompare(candidate);
+  const normBase = normalizeForCompare(base);
+  return normCandidate === normBase || normCandidate.startsWith(`${normBase}${sep}`);
+}
+
 function targetMarkerExists(dirPath: string, kind: ProjectKind): boolean {
   if (!existsSync(dirPath)) return false;
   if (kind === 'flutter') return existsSync(join(dirPath, 'pubspec.yaml'));
@@ -394,6 +420,7 @@ function targetMarkerExists(dirPath: string, kind: ProjectKind): boolean {
   if (kind === 'android') {
     return (
       existsSync(join(dirPath, 'gradlew')) ||
+      existsSync(join(dirPath, 'gradlew.bat')) ||
       existsSync(join(dirPath, 'build.gradle')) ||
       existsSync(join(dirPath, 'build.gradle.kts')) ||
       existsSync(join(dirPath, 'settings.gradle')) ||
@@ -406,7 +433,7 @@ function targetMarkerExists(dirPath: string, kind: ProjectKind): boolean {
 
 export async function getGitRepoRoot(dirPath: string): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync('git', ['-C', dirPath, 'rev-parse', '--show-toplevel'], {
+    const { stdout } = await execCommandAsync('git', ['-C', dirPath, 'rev-parse', '--show-toplevel'], {
       timeout: 2000,
       env: getEnhancedEnv(),
     });
@@ -419,7 +446,7 @@ export async function getGitRepoRoot(dirPath: string): Promise<string | undefine
 
 export async function getGitBranch(dirPath: string): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync('git', ['-C', dirPath, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+    const { stdout } = await execCommandAsync('git', ['-C', dirPath, 'rev-parse', '--abbrev-ref', 'HEAD'], {
       timeout: 2000,
       env: getEnhancedEnv(),
     });
@@ -442,14 +469,14 @@ interface RawGitWorktree {
 
 async function listRawWorktrees(dirPath: string): Promise<RawGitWorktree[]> {
   try {
-    const { stdout } = await execFileAsync('git', ['-C', dirPath, 'worktree', 'list', '--porcelain'], {
+    const { stdout } = await execCommandAsync('git', ['-C', dirPath, 'worktree', 'list', '--porcelain'], {
       timeout: 2500,
       env: getEnhancedEnv(),
     });
-    const blocks = stdout.trim().split(/\n\s*\n/).filter(Boolean);
+    const blocks = stdout.trim().split(/\r?\n\s*\r?\n/).filter(Boolean);
     const results: RawGitWorktree[] = [];
     for (let idx = 0; idx < blocks.length; idx++) {
-      const lines = blocks[idx].split('\n');
+      const lines = blocks[idx].split(/\r?\n/);
       let wtPath = '';
       let head = '';
       let branch = '';
@@ -517,7 +544,7 @@ function mapRawWorktreesForTarget(
       head: r.head,
       isMain: r.isMain,
       isDetached: r.isDetached,
-      isDefaultForTarget: r.path === canonRoot,
+      isDefaultForTarget: pathsEqual(r.path, canonRoot),
       prunable: r.prunable,
       exists,
       targetExists,
@@ -547,7 +574,7 @@ export async function discoverWorktrees(dirPath: string, kind?: ProjectKind): Pr
 export async function pruneWorktrees(dirPath: string): Promise<{ ok: boolean; message: string; output: string }> {
   const repoRoot = (await getGitRepoRoot(dirPath)) || dirPath;
   try {
-    const { stdout, stderr } = await execFileAsync('git', ['-C', repoRoot, 'worktree', 'prune', '-v'], {
+    const { stdout, stderr } = await execCommandAsync('git', ['-C', repoRoot, 'worktree', 'prune', '-v'], {
       timeout: 5000,
       env: getEnhancedEnv(),
     });
@@ -573,7 +600,7 @@ export function resolveEffectiveTargetPath(target: RunnableTarget, worktreePath?
 
   // 1. Exact match against pre-resolved worktrees (matches either worktree root or resolved projectPath)
   const matched = target.worktrees?.find(
-    (w) => canonicalPath(w.path) === canonWt || canonicalPath(w.projectPath) === canonWt,
+    (w) => pathsEqual(canonicalPath(w.path), canonWt) || pathsEqual(canonicalPath(w.projectPath), canonWt),
   );
   if (matched) return matched.projectPath;
 
@@ -749,6 +776,7 @@ export function prioritizeIosAppSchemes(
 }
 
 export async function loadIosSchemes(target: Pick<RunnableTarget, 'iosWorkspace' | 'iosProject' | 'targetPath'>): Promise<string[]> {
+  if (!IS_MAC) return [];
   const cacheKey = target.iosWorkspace || target.iosProject || target.targetPath;
   const cached = iosSchemesCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 5 * 60 * 1000) {
@@ -767,7 +795,7 @@ export async function loadIosSchemes(target: Pick<RunnableTarget, 'iosWorkspace'
   }
 
   try {
-    const { stdout } = await execFileAsync(xcodebuild, args, {
+    const { stdout } = await execCommandAsync(xcodebuild, args, {
       cwd: target.targetPath,
       timeout: 12000,
       env: getEnhancedEnv(),
@@ -812,9 +840,9 @@ export async function discoverProjects(customFolders: string[] = []): Promise<Pr
             (typeof v.path === 'string' && v.path) ||
             '';
           const localPath = uriToPath(rawUri);
-          if (localPath && existsSync(localPath) && !folders.includes(localPath)) {
+          if (localPath && existsSync(localPath) && !folders.some((f) => pathsEqual(f, localPath))) {
             folders.push(localPath);
-            seenFolders.add(localPath);
+            seenFolders.add(normalizeForCompare(localPath));
           }
         }
       }
@@ -863,8 +891,9 @@ export async function discoverProjects(customFolders: string[] = []): Promise<Pr
   // Add user-configured custom folders
   for (const folder of customFolders) {
     const resolved = resolve(folder);
-    if (!existsSync(resolved) || seenFolders.has(resolved)) continue;
-    seenFolders.add(resolved);
+    const key = normalizeForCompare(resolved);
+    if (!existsSync(resolved) || seenFolders.has(key)) continue;
+    seenFolders.add(key);
     const id = `custom:${resolved}`;
     const name = basename(resolved) || resolved;
     const targets: RunnableTarget[] = [];
@@ -919,10 +948,10 @@ export function findTargetByPathOrName(
     const norm = resolve(opts.projectPath);
     const candidates = allTargets.filter(
       (t) =>
-        t.targetPath === norm ||
-        t.rootPath === norm ||
-        norm.startsWith(`${t.targetPath}/`) ||
-        t.targetPath.startsWith(`${norm}/`),
+        pathsEqual(t.targetPath, norm) ||
+        pathsEqual(t.rootPath, norm) ||
+        isPathInsideOrEqual(norm, t.targetPath) ||
+        isPathInsideOrEqual(t.targetPath, norm),
     );
     if (opts.kind) {
       const k = candidates.find((c) => c.kind === opts.kind);

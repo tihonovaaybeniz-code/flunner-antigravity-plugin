@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/*"]
   pull_request:
     branches: [main]
 
@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   build-and-verify:
-    name: Typecheck, Build & Verify Plugin
-    runs-on: ubuntu-latest
+    name: Typecheck, Build & Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - name: Checkout repository
@@ -33,10 +37,30 @@ jobs:
       - name: Build server & UI
         run: npm run build
 
-      - name: Check install script syntax
+      - name: Check install.sh syntax (Linux)
+        if: runner.os == 'Linux'
         run: bash -n install.sh
 
+      - name: Check install.ps1 syntax & help (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "install.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          & .\install.ps1 -Help | Out-Host
+          Write-Host "install.ps1 syntax and -Help verified."
+
       - name: Verify plugin bundle & skills integrity
+        shell: bash
         run: |
           set -euo pipefail
           for f in \
@@ -47,7 +71,9 @@ jobs:
             plugin/skills/flunner/SKILL.md \
             plugin/assets/logo.svg \
             skills/flunner/SKILL.md \
-            skills/flunner-install/SKILL.md
+            skills/flunner-install/SKILL.md \
+            install.sh \
+            install.ps1
           do
             if [[ ! -s "$f" ]]; then
               echo "Missing or empty required file: $f" >&2
@@ -69,12 +95,68 @@ jobs:
             if (!mcp.mcpServers || !mcp.mcpServers.workbench) {
               throw new Error("plugin/mcp_config.json missing mcpServers.workbench");
             }
-            console.log(`Verified plugin ${manifest.name}@${manifest.version}`);
+            console.log(`Verified plugin ${manifest.name}@${manifest.version} on ${process.platform}`);
           '
 
-          diff -u plugin/skills/flunner/SKILL.md skills/flunner/SKILL.md
+          diff -u --strip-trailing-cr plugin/skills/flunner/SKILL.md skills/flunner/SKILL.md
+
+      - name: Smoke-test bundled MCP server startup
+        shell: bash
+        run: |
+          node <<'EOF'
+            const { spawn } = require("node:child_process");
+            const path = require("node:path");
+            const os = require("node:os");
+            const child = spawn(
+              process.execPath,
+              [
+                path.resolve("plugin/bin/server.mjs"),
+                "--data-dir",
+                path.join(os.tmpdir(), "flunner-ci-smoke"),
+                "--ui-html",
+                path.resolve("plugin/ui/app.html"),
+              ],
+              { stdio: ["pipe", "pipe", "pipe"] },
+            );
+            let stdout = "";
+            let stderr = "";
+            child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+            child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+            const req = JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "ci-smoke", version: "1.0.0" },
+              },
+            }) + "\n";
+            child.stdin.write(req);
+            const timer = setTimeout(() => {
+              child.kill();
+              console.error("MCP initialize smoke test timed out. stderr:", stderr);
+              process.exit(1);
+            }, 8000);
+            child.stdout.on("data", () => {
+              if (stdout.includes('"result"') && stdout.includes("flunner-workbench")) {
+                clearTimeout(timer);
+                console.log("MCP server initialize OK on", process.platform);
+                child.kill();
+                process.exit(0);
+              }
+            });
+            child.on("exit", (code) => {
+              if (code && code !== 0) {
+                clearTimeout(timer);
+                console.error("MCP server exited early:", code, stderr);
+                process.exit(1);
+              }
+            });
+          EOF
 
       - name: Upload built plugin artifact
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: flunner-plugin-bundle

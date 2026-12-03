@@ -19,6 +19,7 @@ import {
 } from './icons';
 
 export interface WorktreePopoverProps {
+  hostPlatform?: string;
   worktrees: WorktreeInfo[];
   activeWorktree?: WorktreeInfo;
   gitOverview?: GitRepoOverview | null;
@@ -37,7 +38,10 @@ export interface WorktreePopoverProps {
 }
 
 function shortenPath(full: string): string {
-  const withTilde = full.replace(/^\/Users\/[^/]+/, '~');
+  const withTilde = full
+    .replace(/^\/Users\/[^/]+/, '~')
+    .replace(/^\/home\/[^/]+/, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+/i, '~');
   if (withTilde.length <= 44) return withTilde;
   return `...${withTilde.slice(-41)}`;
 }
@@ -52,6 +56,7 @@ function slugPreview(name: string): string {
 }
 
 export function WorktreePopover({
+  hostPlatform = 'darwin',
   worktrees,
   activeWorktree,
   gitOverview,
@@ -68,6 +73,8 @@ export function WorktreePopover({
   onPrune,
   onOpenGitTab,
 }: WorktreePopoverProps) {
+  const fileManagerLabel =
+    hostPlatform === 'darwin' ? 'Finder' : hostPlatform === 'win32' ? '资源管理器' : '文件管理器';
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [creatingBaseRef, setCreatingBaseRef] = useState<string | null>(null);
@@ -311,7 +318,7 @@ export function WorktreePopover({
             <button
               type="button"
               className="wt-inline-ico"
-              title="在 Finder 中打开目录"
+              title={`在 ${fileManagerLabel} 中打开目录`}
               onClick={(e) => {
                 e.stopPropagation();
                 onOpenInFinder(wt);

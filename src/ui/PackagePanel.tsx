@@ -56,6 +56,7 @@ function formatElapsed(startMs: number, endMs?: number): string {
 }
 
 interface PackagePanelProps {
+  hostPlatform?: string;
   selectedTarget?: RunnableTarget;
   selectedWorktreePath: string;
   selectedDeviceId: string;
@@ -74,6 +75,7 @@ interface PackagePanelProps {
 }
 
 export function PackagePanel({
+  hostPlatform = 'darwin',
   selectedTarget,
   selectedWorktreePath,
   selectedDeviceId,
@@ -90,6 +92,9 @@ export function PackagePanel({
   onSendToAi,
   showToast,
 }: PackagePanelProps) {
+  const fileManagerLabel =
+    hostPlatform === 'darwin' ? 'Finder' : hostPlatform === 'win32' ? '资源管理器' : '文件管理器';
+  const pasteShortcut = hostPlatform === 'darwin' ? '⌘V' : 'Ctrl+V';
   const [profile, setProfile] = useState<PackageProfile | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
 
@@ -620,7 +625,7 @@ export function PackagePanel({
                 type="button"
                 className="btn btn-sm"
                 onClick={() => void handleArtifactAction('open_dir', activeJob.outputDir!)}
-                title="在 Finder 中打开产物目录"
+                title={`在 ${fileManagerLabel} 中打开产物目录`}
               >
                 <IconFolder size={12} />
                 <span>产物目录</span>
@@ -692,7 +697,7 @@ export function PackagePanel({
                 title={
                   canUpdateContext
                     ? '将本次打包报错及代码上下文添加到对话输入框（支持多条累积，可补充说明后再发）'
-                    : '当前为全局视图，点击将复制整理好的报错诊断提示词，去对话 ⌘V 粘贴即可'
+                    : `当前为全局视图，点击将复制整理好的报错诊断提示词，去对话 ${pasteShortcut} 粘贴即可`
                 }
               >
                 {summaryAdded ? <IconCheck size={12} /> : <IconMessagePlus size={12} />}
@@ -837,7 +842,7 @@ export function PackagePanel({
                       type="button"
                       className="btn btn-sm rect"
                       onClick={() => void handleArtifactAction('reveal', art.path)}
-                      title="在 Finder 中定位该产物"
+                      title={`在 ${fileManagerLabel} 中定位该产物`}
                     >
                       <IconExternalLink size={11} />
                       <span>定位</span>

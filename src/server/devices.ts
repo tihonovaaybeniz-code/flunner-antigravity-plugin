@@ -1,9 +1,14 @@
-import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DeviceInfo, ProjectKind } from '../shared/types.js';
-import { execFileAsync, findExecutable, getEnhancedEnv } from './env.js';
+import {
+  execCommandAsync,
+  findExecutable,
+  getEnhancedEnv,
+  IS_MAC,
+  spawnCommand,
+} from './env.js';
 
 let cachedDevices: { ts: number; devices: DeviceInfo[] } | null = null;
 
@@ -11,8 +16,8 @@ async function listFlutterDevices(): Promise<DeviceInfo[]> {
   const flutter = findExecutable('flutter');
   if (!flutter) return [];
   try {
-    const { stdout } = await execFileAsync(flutter, ['devices', '--machine'], {
-      timeout: 12000,
+    const { stdout } = await execCommandAsync(flutter, ['devices', '--machine'], {
+      timeout: 15000,
       env: getEnhancedEnv(),
     });
     const startIdx = stdout.indexOf('[');
@@ -32,7 +37,7 @@ async function listFlutterDevices(): Promise<DeviceInfo[]> {
         supportedKinds.push('android');
       } else if (targetPlatform.startsWith('darwin') || id === 'macos') {
         platform = 'macos';
-      } else if (targetPlatform.startsWith('web') || id === 'chrome') {
+      } else if (targetPlatform.startsWith('web') || id === 'chrome' || id === 'edge' || id === 'web-server') {
         platform = 'web';
       } else {
         platform = 'desktop';
@@ -61,11 +66,11 @@ async function listAndroidAdbDevices(): Promise<DeviceInfo[]> {
   const results: DeviceInfo[] = [];
   if (adb) {
     try {
-      const { stdout } = await execFileAsync(adb, ['devices', '-l'], {
+      const { stdout } = await execCommandAsync(adb, ['devices', '-l'], {
         timeout: 4000,
         env: getEnhancedEnv(),
       });
-      for (const line of stdout.split('\n').slice(1)) {
+      for (const line of stdout.split(/\r?\n/).slice(1)) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('*')) continue;
         const parts = trimmed.split(/\s+/);
@@ -95,11 +100,11 @@ async function listAndroidAdbDevices(): Promise<DeviceInfo[]> {
   const emulatorBin = findExecutable('emulator');
   if (emulatorBin) {
     try {
-      const { stdout } = await execFileAsync(emulatorBin, ['-list-avds'], {
+      const { stdout } = await execCommandAsync(emulatorBin, ['-list-avds'], {
         timeout: 4000,
         env: getEnhancedEnv(),
       });
-      for (const line of stdout.split('\n')) {
+      for (const line of stdout.split(/\r?\n/)) {
         const avd = line.trim();
         if (!avd) continue;
         results.push({
@@ -121,13 +126,14 @@ async function listAndroidAdbDevices(): Promise<DeviceInfo[]> {
 }
 
 async function listIosSimulatorsAndDevices(): Promise<DeviceInfo[]> {
+  if (!IS_MAC) return [];
   const xcrun = findExecutable('xcrun');
   if (!xcrun) return [];
   const results: DeviceInfo[] = [];
 
   // 1. Simulators via simctl
   try {
-    const { stdout } = await execFileAsync(
+    const { stdout } = await execCommandAsync(
       xcrun,
       ['simctl', 'list', 'devices', 'available', '-j'],
       { timeout: 5000, env: getEnhancedEnv() },
@@ -162,7 +168,7 @@ async function listIosSimulatorsAndDevices(): Promise<DeviceInfo[]> {
   // 2. Physical iOS devices via devicectl (macOS Xcode 15+)
   const tmpFile = join(tmpdir(), `flunner-devicectl-${process.pid}-${Date.now()}.json`);
   try {
-    await execFileAsync(
+    await execCommandAsync(
       xcrun,
       ['devicectl', 'list', 'devices', '--json-output', tmpFile],
       { timeout: 4500, env: getEnhancedEnv() },
@@ -279,6 +285,9 @@ export async function discoverDevices(forceRefresh = false): Promise<DeviceInfo[
 }
 
 export async function bootIosSimulator(udid?: string): Promise<{ ok: boolean; message: string; udid?: string }> {
+  if (!IS_MAC) {
+    return { ok: false, message: 'iOS 模拟器仅支持在 macOS 上运行。' };
+  }
   const xcrun = findExecutable('xcrun');
   if (!xcrun) return { ok: false, message: 'xcrun not found on this machine.' };
 
@@ -292,7 +301,7 @@ export async function bootIosSimulator(udid?: string): Promise<{ ok: boolean; me
 
   if (targetUdid) {
     try {
-      await execFileAsync(xcrun, ['simctl', 'boot', targetUdid], {
+      await execCommandAsync(xcrun, ['simctl', 'boot', targetUdid], {
         timeout: 15000,
         env: getEnhancedEnv(),
       });
@@ -305,7 +314,7 @@ export async function bootIosSimulator(udid?: string): Promise<{ ok: boolean; me
   }
 
   try {
-    await execFileAsync('open', ['-a', 'Simulator'], { timeout: 5000, env: getEnhancedEnv() });
+    await execCommandAsync('open', ['-a', 'Simulator'], { timeout: 5000, env: getEnhancedEnv() });
   } catch {
     // ignore if headless
   }
@@ -314,10 +323,13 @@ export async function bootIosSimulator(udid?: string): Promise<{ ok: boolean; me
 }
 
 export async function shutdownIosSimulator(udid: string): Promise<{ ok: boolean; message: string }> {
+  if (!IS_MAC) {
+    return { ok: false, message: 'iOS 模拟器仅支持在 macOS 上运行。' };
+  }
   const xcrun = findExecutable('xcrun');
   if (!xcrun) return { ok: false, message: 'xcrun not found.' };
   try {
-    await execFileAsync(xcrun, ['simctl', 'shutdown', udid], { timeout: 10000, env: getEnhancedEnv() });
+    await execCommandAsync(xcrun, ['simctl', 'shutdown', udid], { timeout: 10000, env: getEnhancedEnv() });
     cachedDevices = null;
     return { ok: true, message: `Shutdown simulator ${udid}` };
   } catch (err) {
@@ -331,7 +343,7 @@ export async function launchAndroidEmulator(avdName: string): Promise<{ ok: bool
     return { ok: false, message: 'Android emulator binary not found in PATH / ANDROID_HOME.' };
   }
   const cleanName = avdName.replace(/^avd:/, '');
-  const child = spawn(emulatorBin, ['-avd', cleanName], {
+  const child = spawnCommand(emulatorBin, ['-avd', cleanName], {
     detached: true,
     stdio: 'ignore',
     env: getEnhancedEnv(),

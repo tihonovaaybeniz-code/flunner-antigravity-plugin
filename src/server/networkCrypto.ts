@@ -211,7 +211,21 @@ export class RsaKeyStore {
 
   constructor(dataDir: string) {
     this.pluginKeyPath = join(dataDir, KEY_FILE_NAME);
-    this.nativeFlunnerKeyPath = join(homedir(), 'Library', 'Application Support', 'Flunner', KEY_FILE_NAME);
+    if (process.platform === 'darwin') {
+      this.nativeFlunnerKeyPath = join(homedir(), 'Library', 'Application Support', 'Flunner', KEY_FILE_NAME);
+    } else if (process.platform === 'win32') {
+      this.nativeFlunnerKeyPath = join(
+        process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'),
+        'Flunner',
+        KEY_FILE_NAME,
+      );
+    } else {
+      this.nativeFlunnerKeyPath = join(
+        process.env.XDG_CONFIG_HOME || join(homedir(), '.config'),
+        'flunner',
+        KEY_FILE_NAME,
+      );
+    }
     this.reload();
   }
 

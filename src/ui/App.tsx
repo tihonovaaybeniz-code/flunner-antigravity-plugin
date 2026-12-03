@@ -210,6 +210,20 @@ function ToggleSwitch({
 }
 
 export function AppView() {
+  const [hostPlatform, setHostPlatform] = useState<string>(() => {
+    if (typeof navigator !== 'undefined') {
+      const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+      if (ua.includes('win')) return 'win32';
+      if (ua.includes('linux')) return 'linux';
+    }
+    return 'darwin';
+  });
+  const isMacHost = hostPlatform === 'darwin';
+  const isWindowsHost = hostPlatform === 'win32';
+  const fileManagerLabel = isMacHost ? 'Finder' : isWindowsHost ? '资源管理器' : '文件管理器';
+  const pasteShortcut = isMacHost ? '⌘V' : 'Ctrl+V';
+  const systemProxyShortLabel = isMacHost ? 'macOS 代理' : isWindowsHost ? 'Windows 代理' : '系统代理';
+
   const [projects, setProjects] = useState<ProjectEntry[]>([]);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -325,6 +339,7 @@ export function AppView() {
   }, []);
 
   const applyBootstrap = useCallback((data: WorkbenchBootstrap) => {
+    if (data.hostPlatform) setHostPlatform(data.hostPlatform);
     setProjects(data.projects || []);
     setDevices(data.devices || []);
     setSessions(data.sessions || []);
@@ -1368,6 +1383,8 @@ export function AppView() {
       | 'ios_sim_ca'
       | 'mac_proxy_on'
       | 'mac_proxy_off'
+      | 'system_proxy_on'
+      | 'system_proxy_off'
       | 'reveal_ca',
     extra: Record<string, unknown> = {},
   ) => {
@@ -1476,10 +1493,10 @@ export function AppView() {
       await handleCopyText(
         promptText,
         label,
-        '当前为全局视图，已复制错误诊断内容到剪贴板，去对话 ⌘V 粘贴即可',
+        `当前为全局视图，已复制错误诊断内容到剪贴板，去对话 ${pasteShortcut} 粘贴即可`,
       );
     },
-    [app, canMessage, handleCopyText, showToast],
+    [app, canMessage, handleCopyText, pasteShortcut, showToast],
   );
 
   const handleAddToConversation = useCallback(
@@ -1520,10 +1537,10 @@ export function AppView() {
       await handleCopyText(
         item.promptText,
         '错误诊断内容',
-        '当前为全局视图，已复制错误诊断内容到剪贴板，去对话 ⌘V 粘贴即可',
+        `当前为全局视图，已复制错误诊断内容到剪贴板，去对话 ${pasteShortcut} 粘贴即可`,
       );
     },
-    [app, canMessage, canUpdateContext, handleCopyText, handleSendPromptToAi, showToast],
+    [app, canMessage, canUpdateContext, handleCopyText, handleSendPromptToAi, pasteShortcut, showToast],
   );
 
   const handleClearConversationContext = useCallback(async () => {
@@ -1836,14 +1853,14 @@ export function AppView() {
 
   const maintenanceTasks = useMemo(() => {
     if (!selectedTarget) return [];
-    const base = [{ id: 'open_in_finder', label: '在 Finder 中打开' }];
+    const base = [{ id: 'open_in_finder', label: `在 ${fileManagerLabel} 中打开` }];
     if (selectedTarget.kind === 'flutter') {
       return [
         { id: 'pub_get', label: 'flutter pub get' },
         { id: 'clean_pub_get', label: 'Clean + Pub Get' },
         { id: 'flutter_doctor', label: 'flutter doctor' },
         { id: 'open_devtools', label: '打开 DevTools' },
-        { id: 'open_ios_simulator', label: '打开 iOS Simulator' },
+        ...(isMacHost ? [{ id: 'open_ios_simulator', label: '打开 iOS Simulator' }] : []),
         ...base,
       ];
     }
@@ -1864,15 +1881,19 @@ export function AppView() {
     }
     if (selectedTarget.kind === 'ios') {
       return [
-        ...(selectedTarget.iosHasPodfile ? [{ id: 'pod_install', label: 'pod install' }] : []),
-        { id: 'xcode_clean', label: 'xcodebuild clean' },
-        { id: 'open_xcode', label: '在 Xcode 中打开' },
-        { id: 'open_ios_simulator', label: '打开 iOS Simulator' },
+        ...(isMacHost && selectedTarget.iosHasPodfile ? [{ id: 'pod_install', label: 'pod install' }] : []),
+        ...(isMacHost
+          ? [
+              { id: 'xcode_clean', label: 'xcodebuild clean' },
+              { id: 'open_xcode', label: '在 Xcode 中打开' },
+              { id: 'open_ios_simulator', label: '打开 iOS Simulator' },
+            ]
+          : []),
         ...base,
       ];
     }
     return base;
-  }, [selectedTarget]);
+  }, [fileManagerLabel, isMacHost, selectedTarget]);
 
   if (error) {
     return (
@@ -2133,7 +2154,7 @@ export function AppView() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <input
                 className="search-input no-icon"
-                placeholder="绝对路径，如 ~/code/my-app"
+                placeholder={isWindowsHost ? '绝对路径，如 C:\\code\\my-app' : '绝对路径，如 ~/code/my-app'}
                 value={newFolderInput}
                 onChange={(e) => setNewFolderInput(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void handleAddCustomFolder()}
@@ -2251,6 +2272,7 @@ export function AppView() {
           {(targetWorktrees.length > 0 || gitOverview?.isGitRepo) && (
             <div className="git-pill-group">
               <WorktreePopover
+                hostPlatform={hostPlatform}
                 worktrees={targetWorktrees}
                 activeWorktree={activeWorktree}
                 gitOverview={gitOverview}
@@ -3054,6 +3076,7 @@ export function AppView() {
             {showNetGuide && (
               <NetworkGuide
                 mode="drawer"
+                hostPlatform={hostPlatform}
                 activeSession={activeSession}
                 selectedKind={selectedTarget?.kind}
                 activeDevice={devices.find((d) => d.id === (activeSession?.deviceId || selectedDeviceId))}
@@ -3135,7 +3158,7 @@ export function AppView() {
                     </span>
                   </button>
                 )}
-                {(activeSession.kind === 'ios' || activeSession.kind === 'flutter') && (
+                {isMacHost && (activeSession.kind === 'ios' || activeSession.kind === 'flutter') && (
                   <button
                     type="button"
                     className={`btn btn-sm ${activeSession.networkCapture.deviceCertInstalled ? 'btn-accent' : ''}`}
@@ -3148,26 +3171,34 @@ export function AppView() {
                     </span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  className={`btn btn-sm ${activeSession.networkCapture.systemProxyEnabled ? 'btn-accent' : ''}`}
-                  disabled={busyAction.startsWith('net:mac_proxy')}
-                  onClick={() =>
-                    void handleNetworkCaptureAction(
-                      activeSession.networkCapture?.systemProxyEnabled ? 'mac_proxy_off' : 'mac_proxy_on',
-                    )
-                  }
-                  title="临时开启 macOS 系统代理（iOS 模拟器共用宿主机网络，关闭代理或停止会话时自动还原）"
-                >
-                  <span>
-                    {activeSession.networkCapture.systemProxyEnabled ? 'macOS 代理已开启' : '开启 macOS 代理'}
-                  </span>
-                </button>
+                {(isMacHost || isWindowsHost) && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${activeSession.networkCapture.systemProxyEnabled ? 'btn-accent' : ''}`}
+                    disabled={busyAction.startsWith('net:mac_proxy') || busyAction.startsWith('net:system_proxy')}
+                    onClick={() =>
+                      void handleNetworkCaptureAction(
+                        activeSession.networkCapture?.systemProxyEnabled ? 'system_proxy_off' : 'system_proxy_on',
+                      )
+                    }
+                    title={
+                      isMacHost
+                        ? '临时开启 macOS 系统代理（iOS 模拟器共用宿主机网络，关闭代理或停止会话时自动还原）'
+                        : '临时开启 Windows 系统代理（通过注册表配置并在关闭代理或停止会话时自动还原）'
+                    }
+                  >
+                    <span>
+                      {activeSession.networkCapture.systemProxyEnabled
+                        ? `${systemProxyShortLabel}已开启`
+                        : `开启 ${systemProxyShortLabel}`}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-sm"
                   onClick={() => void handleNetworkCaptureAction('reveal_ca')}
-                  title="在 Finder 中显示 Flunner CA 根证书（供真机或浏览器手动安装信任）"
+                  title={`在 ${fileManagerLabel} 中显示 Flunner CA 根证书（供真机或浏览器手动安装信任）`}
                 >
                   <span>CA 证书</span>
                 </button>
@@ -3305,6 +3336,7 @@ export function AppView() {
                     visibleNetwork.length === 0 ? (
                       <NetworkGuide
                         mode="inline"
+                        hostPlatform={hostPlatform}
                         activeSession={activeSession}
                         selectedKind={selectedTarget?.kind}
                         activeDevice={devices.find((d) => d.id === (activeSession.deviceId || selectedDeviceId))}
@@ -3583,6 +3615,7 @@ export function AppView() {
         {/* TAB 3: PACKAGING & RELEASE */}
         {activeTab === 'package' && (
           <PackagePanel
+            hostPlatform={hostPlatform}
             selectedTarget={selectedTarget}
             selectedWorktreePath={selectedWorktreePath}
             selectedDeviceId={selectedDeviceId}
@@ -3608,6 +3641,7 @@ export function AppView() {
         {/* TAB 4: GIT BRANCHES, WORKTREES & HISTORY */}
         {activeTab === 'git' && (
           <GitPanel
+            hostPlatform={hostPlatform}
             selectedTarget={selectedTarget}
             selectedWorktreePath={selectedWorktreePath}
             activeWorktree={activeWorktree}

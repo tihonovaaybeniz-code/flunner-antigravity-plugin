@@ -304,6 +304,7 @@ export interface SavedPrefs {
 }
 
 export interface WorkbenchBootstrap {
+  hostPlatform?: string;
   projects: ProjectEntry[];
   devices: DeviceInfo[];
   sessions: SessionSummary[];

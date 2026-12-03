@@ -1,8 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
   DeviceInfo,
   LogEntry,
@@ -24,10 +24,20 @@ import {
   launchAndroidEmulator,
 } from './devices.js';
 import {
-  execFileAsync,
+  execCommandAsync,
   findExecutable,
   getEnhancedEnv,
+  getFileManagerLabel,
+  getSystemProxyLabel,
+  IS_MAC,
+  IS_WINDOWS,
+  killProcessTree,
+  openDirectory,
+  openExternalUrl,
   resolveFlutterCommand,
+  resolveGradleCommand,
+  revealInFileManager,
+  spawnCommand,
   stripAnsi,
 } from './env.js';
 import { loadIosSchemes, resolveEffectiveTargetPath } from './projects.js';
@@ -135,21 +145,8 @@ function classifyLogLine(line: string, isStderr = false): { level: LogLevel; isH
   return { level: 'info', isHttp };
 }
 
-function killProcessGroup(child: ChildProcess | undefined, signal: NodeJS.Signals): void {
-  if (!child || child.exitCode !== null || child.killed) return;
-  try {
-    if (child.pid) {
-      process.kill(-child.pid, signal);
-      return;
-    }
-  } catch {
-    // fallback to direct kill
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // ignore
-  }
+function killProcessGroup(child: ChildProcess | undefined, signal: NodeJS.Signals, sync = false): void {
+  killProcessTree(child, signal, sync);
 }
 
 export class RunnerManager {
@@ -164,22 +161,22 @@ export class RunnerManager {
     dataDir?: string,
   ) {
     this.caManager = new ProxyCaManager(dataDir || join(tmpdir(), 'flunner-data'));
-    const cleanup = () => {
+    const cleanup = (sync = false) => {
       for (const s of this.sessions.values()) {
         s.vmInspector.disconnect();
         s.nodeHook?.stop();
         s.cdpInspector?.disconnect();
         void s.proxy?.stop();
-        killProcessGroup(s.child, 'SIGTERM');
-        killProcessGroup(s.auxChild, 'SIGTERM');
+        killProcessGroup(s.child, 'SIGTERM', sync);
+        killProcessGroup(s.auxChild, 'SIGTERM', sync);
       }
       for (const m of this.maintenanceTasks.values()) {
-        killProcessGroup(m.child, 'SIGTERM');
+        killProcessGroup(m.child, 'SIGTERM', sync);
       }
     };
-    process.once('SIGTERM', cleanup);
-    process.once('SIGINT', cleanup);
-    process.once('exit', cleanup);
+    process.once('SIGTERM', () => cleanup(false));
+    process.once('SIGINT', () => cleanup(false));
+    process.once('exit', () => cleanup(true));
   }
 
   redecryptAllSessions(): void {
@@ -438,6 +435,7 @@ export class RunnerManager {
       configureAndroidAdb?: boolean;
       installIosSimCa?: boolean;
       enableMacSystemProxy?: boolean;
+      enableSystemProxy?: boolean;
     } = {},
   ): Promise<{ ok: boolean; message: string; capture?: NetworkCaptureState }> {
     const s = this.sessions.get(sessionId);
@@ -475,8 +473,8 @@ export class RunnerManager {
         }
       }
 
-      if (opts.enableMacSystemProxy) {
-        const r = await s.proxy.enableMacSystemProxy();
+      if (opts.enableSystemProxy || opts.enableMacSystemProxy) {
+        const r = await s.proxy.enableSystemProxy();
         notes.push(r.message);
       }
 
@@ -506,16 +504,24 @@ export class RunnerManager {
 
   async configureProxyDevice(
     sessionId: string,
-    action: 'android_adb_on' | 'android_adb_off' | 'ios_sim_ca' | 'mac_proxy_on' | 'mac_proxy_off' | 'reveal_ca',
+    action:
+      | 'android_adb_on'
+      | 'android_adb_off'
+      | 'ios_sim_ca'
+      | 'mac_proxy_on'
+      | 'mac_proxy_off'
+      | 'system_proxy_on'
+      | 'system_proxy_off'
+      | 'reveal_ca',
   ): Promise<{ ok: boolean; message: string; capture?: NetworkCaptureState }> {
     const s = this.sessions.get(sessionId);
     if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
 
     if (action === 'reveal_ca') {
       const ca = await this.caManager.ensureCa();
-      if (!ca) return { ok: false, message: '无法生成 CA 证书（缺少 openssl）' };
-      await execFileAsync('open', ['-R', ca.certPath], { timeout: 5000, env: getEnhancedEnv() }).catch(() => {});
-      return { ok: true, message: `已在 Finder 中显示 CA 证书：${ca.certPath}`, capture: this.buildNetworkCaptureState(s) };
+      if (!ca) return { ok: false, message: '无法生成 CA 证书（缺少 openssl，Windows 可安装 Git for Windows 或 OpenSSL）' };
+      await revealInFileManager(ca.certPath).catch(() => {});
+      return { ok: true, message: `已在 ${getFileManagerLabel()} 中显示 CA 证书：${ca.certPath}`, capture: this.buildNetworkCaptureState(s) };
     }
 
     if (!s.proxy || !s.proxy.active) {
@@ -532,18 +538,21 @@ export class RunnerManager {
       return { ok: true, message: '已清除 Android ADB 代理', capture: this.buildNetworkCaptureState(s) };
     }
     if (action === 'ios_sim_ca') {
+      if (!IS_MAC) {
+        return { ok: false, message: 'iOS 模拟器证书安装仅支持 macOS' };
+      }
       const udid = s.iosSimUdid || (s.device?.platform === 'ios' && s.device.isEmulator ? s.device.udid || s.device.id : undefined);
       if (!udid) return { ok: false, message: '当前会话未绑定 iOS 模拟器（真机请导出 CA 证书后在设置中信任）' };
       const res = await s.proxy.installIosSimulatorCa(udid);
       return { ...res, capture: this.buildNetworkCaptureState(s) };
     }
-    if (action === 'mac_proxy_on') {
-      const res = await s.proxy.enableMacSystemProxy();
+    if (action === 'mac_proxy_on' || action === 'system_proxy_on') {
+      const res = await s.proxy.enableSystemProxy();
       return { ...res, capture: this.buildNetworkCaptureState(s) };
     }
-    if (action === 'mac_proxy_off') {
-      await s.proxy.disableMacSystemProxy();
-      return { ok: true, message: '已关闭 macOS 系统代理', capture: this.buildNetworkCaptureState(s) };
+    if (action === 'mac_proxy_off' || action === 'system_proxy_off') {
+      await s.proxy.disableSystemProxy();
+      return { ok: true, message: `已关闭${getSystemProxyLabel()}`, capture: this.buildNetworkCaptureState(s) };
     }
     return { ok: false, message: `未知代理操作：${action}` };
   }
@@ -673,13 +682,13 @@ export class RunnerManager {
         const args = s.androidSerial
           ? ['-s', s.androidSerial, 'shell', 'am', 'force-stop', s.androidAppId]
           : ['shell', 'am', 'force-stop', s.androidAppId];
-        await execFileAsync(adb, args, { timeout: 3000, env: getEnhancedEnv() }).catch(() => {});
+        await execCommandAsync(adb, args, { timeout: 3000, env: getEnhancedEnv() }).catch(() => {});
       }
     }
-    if (s.target.kind === 'ios' && s.iosSimUdid && s.iosBundleId) {
+    if (s.target.kind === 'ios' && s.iosSimUdid && s.iosBundleId && IS_MAC) {
       const xcrun = findExecutable('xcrun');
       if (xcrun) {
-        await execFileAsync(
+        await execCommandAsync(
           xcrun,
           ['simctl', 'terminate', s.iosSimUdid, s.iosBundleId],
           { timeout: 3000, env: getEnhancedEnv() },
@@ -804,7 +813,7 @@ export class RunnerManager {
         .replace(/^ws:\/\//, 'http://')
         .replace(/^wss:\/\//, 'https://')
         .replace(/\/ws$/, '/');
-      await execFileAsync('open', [httpUri], { timeout: 5000, env: getEnhancedEnv() }).catch(() => {});
+      await openExternalUrl(httpUri).catch(() => {});
       return { ok: true, message: `Opened VM Service / DevTools URL: ${httpUri}` };
     }
 
@@ -815,19 +824,22 @@ export class RunnerManager {
     const cwd = resolveEffectiveTargetPath(target, worktreePath);
 
     if (task === 'open_in_finder') {
-      await execFileAsync('open', [cwd], { timeout: 5000, env: getEnhancedEnv() });
-      return { ok: true, message: `Opened ${cwd} in Finder.` };
+      await openDirectory(cwd);
+      return { ok: true, message: `已在 ${getFileManagerLabel()} 中打开 ${cwd}` };
     }
     if (task === 'open_xcode') {
-      const wsName = target.iosWorkspace ? target.iosWorkspace.split('/').pop() : undefined;
-      const projName = target.iosProject ? target.iosProject.split('/').pop() : undefined;
+      if (!IS_MAC) {
+        return { ok: false, message: 'Xcode 仅支持在 macOS 上打开。' };
+      }
+      const wsName = target.iosWorkspace ? basename(target.iosWorkspace) : undefined;
+      const projName = target.iosProject ? basename(target.iosProject) : undefined;
       const file =
         (wsName && existsSync(join(cwd, wsName)) ? join(cwd, wsName) : undefined) ||
         (projName && existsSync(join(cwd, projName)) ? join(cwd, projName) : undefined) ||
         target.iosWorkspace ||
         target.iosProject ||
         cwd;
-      await execFileAsync('open', [file], { timeout: 5000, env: getEnhancedEnv() });
+      await execCommandAsync('open', [file], { timeout: 5000, env: getEnhancedEnv() });
       return { ok: true, message: `Opened ${file} in Xcode.` };
     }
 
@@ -860,7 +872,7 @@ export class RunnerManager {
       cmd = findExecutable(pm) || pm;
       args = ['run', 'lint'];
     } else if (task === 'gradle_clean') {
-      cmd = existsSync(join(cwd, 'gradlew')) ? './gradlew' : findExecutable('gradle') || 'gradle';
+      cmd = resolveGradleCommand(cwd);
       args = ['clean'];
     } else if (task === 'android_clear_data') {
       if (!target.androidAppId) return { ok: false, message: 'Cannot determine Android applicationId.' };
@@ -869,9 +881,15 @@ export class RunnerManager {
         ? ['-s', deviceId, 'shell', 'pm', 'clear', target.androidAppId]
         : ['shell', 'pm', 'clear', target.androidAppId];
     } else if (task === 'pod_install') {
+      if (!IS_MAC) {
+        return { ok: false, message: 'CocoaPods (pod install) 仅支持在 macOS 上运行。' };
+      }
       cmd = findExecutable('pod') || 'pod';
       args = ['install'];
     } else if (task === 'xcode_clean') {
+      if (!IS_MAC) {
+        return { ok: false, message: 'xcodebuild 仅支持在 macOS 上运行。' };
+      }
       cmd = findExecutable('xcodebuild') || 'xcodebuild';
       args = ['clean'];
       if (target.iosWorkspace) args.push('-workspace', target.iosWorkspace);
@@ -926,10 +944,10 @@ export class RunnerManager {
 
     return new Promise((resolve) => {
       const chunks: string[] = [];
-      const child = spawn(cmd, args, {
+      const child = spawnCommand(cmd, args, {
         cwd,
         env: getEnhancedEnv(),
-        detached: true,
+        managedGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       if (taskEntry) {
@@ -1006,10 +1024,10 @@ export class RunnerManager {
 
     this.appendLog(s, `$ ${command} ${args.join(' ')}`, 'command');
 
-    const child = spawn(command, args, {
+    const child = spawnCommand(command, args, {
       cwd: s.targetPath,
       env: getEnhancedEnv(),
-      detached: true,
+      managedGroup: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     s.child = child;
@@ -1208,7 +1226,12 @@ export class RunnerManager {
       const { ingestUrl, token, hookPath } = await hook.start();
       s.nodeHook = hook;
       const existingNodeOpts = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : '';
-      hookEnv.NODE_OPTIONS = `${existingNodeOpts}--require ${hookPath}`;
+      // Normalize backslashes to forward slashes & quote so NODE_OPTIONS works when Windows temp path contains spaces
+      const safeHookPath = IS_WINDOWS ? hookPath.replace(/\\/g, '/') : hookPath;
+      const quotedHookArg = /[\s"]/.test(safeHookPath)
+        ? `--require="${safeHookPath.replace(/"/g, '\\"')}"`
+        : `--require=${safeHookPath}`;
+      hookEnv.NODE_OPTIONS = `${existingNodeOpts}${quotedHookArg}`;
       hookEnv.FLUNNER_NET_INGEST_URL = ingestUrl;
       hookEnv.FLUNNER_NET_TOKEN = token;
       this.appendLog(s, 'Node HTTP/Fetch network capture hook enabled.', 'system');
@@ -1219,10 +1242,10 @@ export class RunnerManager {
     const args = ['run', scriptName, ...(s.extraArgs || [])];
     this.appendLog(s, `$ ${pm} ${args.join(' ')}`, 'command');
 
-    const child = spawn(cmd, args, {
+    const child = spawnCommand(cmd, args, {
       cwd: s.targetPath,
       env: getEnhancedEnv(hookEnv),
-      detached: true,
+      managedGroup: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     s.child = child;
@@ -1286,18 +1309,17 @@ export class RunnerManager {
     s.androidSerial = serial;
     s.androidAppId = s.target.androidAppId;
 
-    const gradlew = join(s.targetPath, 'gradlew');
-    const cmd = existsSync(gradlew) ? './gradlew' : findExecutable('gradle') || 'gradle';
+    const cmd = resolveGradleCommand(s.targetPath);
     const task = `:${mod}:installDebug`;
 
     this.appendLog(s, `$ ${cmd} ${task}${serial ? ` (ANDROID_SERIAL=${serial})` : ''}`, 'command');
 
     const env = getEnhancedEnv(serial ? { ANDROID_SERIAL: serial } : undefined);
     const buildExitCode = await new Promise<number | null>((resolve) => {
-      const child = spawn(cmd, [task, ...(s.extraArgs || [])], {
+      const child = spawnCommand(cmd, [task, ...(s.extraArgs || [])], {
         cwd: s.targetPath,
         env,
-        detached: true,
+        managedGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       s.child = child;
@@ -1341,7 +1363,7 @@ export class RunnerManager {
     const adbPrefix = serial ? ['-s', serial] : [];
     // Launch app via monkey launcher intent
     try {
-      await execFileAsync(
+      await execCommandAsync(
         adb,
         [...adbPrefix, 'shell', 'monkey', '-p', s.androidAppId, '-c', 'android.intent.category.LAUNCHER', '1'],
         { timeout: 6000, env: getEnhancedEnv() },
@@ -1356,7 +1378,7 @@ export class RunnerManager {
     for (let attempt = 0; attempt < 4; attempt++) {
       await new Promise((r) => setTimeout(r, 500));
       try {
-        const { stdout } = await execFileAsync(adb, [...adbPrefix, 'shell', 'pidof', '-s', s.androidAppId], {
+        const { stdout } = await execCommandAsync(adb, [...adbPrefix, 'shell', 'pidof', '-s', s.androidAppId], {
           timeout: 3000,
           env: getEnhancedEnv(),
         });
@@ -1378,9 +1400,9 @@ export class RunnerManager {
       'system',
     );
 
-    const logcat = spawn(adb, logcatArgs, {
+    const logcat = spawnCommand(adb, logcatArgs, {
       env: getEnhancedEnv(),
-      detached: true,
+      managedGroup: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     s.auxChild = logcat;
@@ -1415,6 +1437,14 @@ export class RunnerManager {
   // -------------------- iOS Native Runner --------------------
 
   private async startIosSession(s: ManagedSession): Promise<void> {
+    if (!IS_MAC) {
+      s.status = 'error';
+      s.lastError = 'iOS 原生编译与运行仅支持 macOS（需要 Xcode 命令行工具）。';
+      s.stoppedAt = Date.now();
+      this.appendLog(s, s.lastError, 'error');
+      return;
+    }
+
     const xcodebuild = findExecutable('xcodebuild');
     const xcrun = findExecutable('xcrun');
     if (!xcodebuild || !xcrun) {
@@ -1498,10 +1528,10 @@ export class RunnerManager {
     this.appendLog(s, `$ xcodebuild ${args.join(' ')}`, 'command');
 
     const exitCode = await new Promise<number | null>((resolve) => {
-      const child = spawn(xcodebuild, args, {
+      const child = spawnCommand(xcodebuild, args, {
         cwd: s.targetPath,
         env: getEnhancedEnv(),
-        detached: true,
+        managedGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       s.child = child;
@@ -1554,7 +1584,7 @@ export class RunnerManager {
 
     let bundleId = '';
     try {
-      const { stdout } = await execFileAsync(
+      const { stdout } = await execCommandAsync(
         'plutil',
         ['-extract', 'CFBundleIdentifier', 'raw', join(appBundlePath, 'Info.plist')],
         { timeout: 4000, env: getEnhancedEnv() },
@@ -1573,11 +1603,11 @@ export class RunnerManager {
     if (dev.isEmulator) {
       try {
         this.appendLog(s, `Installing ${appBundlePath} onto simulator ${udid}...`, 'system');
-        await execFileAsync(xcrun, ['simctl', 'install', udid, appBundlePath], {
+        await execCommandAsync(xcrun, ['simctl', 'install', udid, appBundlePath], {
           timeout: 30000,
           env: getEnhancedEnv(),
         });
-        await execFileAsync('open', ['-a', 'Simulator'], { timeout: 4000, env: getEnhancedEnv() }).catch(() => {});
+        await execCommandAsync('open', ['-a', 'Simulator'], { timeout: 4000, env: getEnhancedEnv() }).catch(() => {});
       } catch (err) {
         s.status = 'error';
         s.lastError = `simctl install failed: ${(err as Error).message}`;
@@ -1588,9 +1618,9 @@ export class RunnerManager {
 
       s.status = 'running';
       this.appendLog(s, `Launching ${bundleId} with console stream...`, 'system');
-      const runner = spawn(xcrun, ['simctl', 'launch', '--console-pty', udid, bundleId], {
+      const runner = spawnCommand(xcrun, ['simctl', 'launch', '--console-pty', udid, bundleId], {
         env: getEnhancedEnv(),
-        detached: true,
+        managedGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       s.child = runner;
@@ -1618,16 +1648,16 @@ export class RunnerManager {
       // Physical iOS device via devicectl
       try {
         this.appendLog(s, `Installing ${appBundlePath} onto device ${udid}...`, 'system');
-        await execFileAsync(xcrun, ['devicectl', 'device', 'install', 'app', '--device', udid, appBundlePath], {
+        await execCommandAsync(xcrun, ['devicectl', 'device', 'install', 'app', '--device', udid, appBundlePath], {
           timeout: 45000,
           env: getEnhancedEnv(),
         });
         s.status = 'running';
         this.appendLog(s, `Launching ${bundleId} on physical device...`, 'system');
-        const runner = spawn(
+        const runner = spawnCommand(
           xcrun,
           ['devicectl', 'device', 'process', 'launch', '--console', '--device', udid, bundleId],
-          { env: getEnhancedEnv(), detached: true, stdio: ['ignore', 'pipe', 'pipe'] },
+          { env: getEnhancedEnv(), managedGroup: true, stdio: ['ignore', 'pipe', 'pipe'] },
         );
         s.child = runner;
         runner.stdout?.on('data', (b: Buffer) => {

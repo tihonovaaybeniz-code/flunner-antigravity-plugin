@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, relative } from 'node:path';
 import type {
@@ -13,10 +13,18 @@ import type {
   VersionInfo,
 } from '../shared/types.js';
 import {
-  execFileAsync,
+  execCommandAsync,
   findExecutable,
   getEnhancedEnv,
+  getFileManagerLabel,
+  IS_MAC,
+  IS_WINDOWS,
+  killProcessTree,
+  openDirectory,
   resolveFlutterCommand,
+  resolveGradleCommand,
+  revealInFileManager,
+  spawnCommand,
   stripAnsi,
 } from './env.js';
 import { loadIosSchemes, resolveEffectiveTargetPath } from './projects.js';
@@ -283,7 +291,8 @@ export function inspectPackageProfile(target: RunnableTarget, worktreePath?: str
     formats.push(
       { id: 'apk', label: 'Flutter Release APK' },
       { id: 'aab', label: 'Flutter AppBundle (AAB)' },
-      { id: 'ipa', label: 'Flutter iOS IPA' },
+      ...(IS_WINDOWS ? [{ id: 'windows', label: 'Flutter Windows Desktop' }] : []),
+      { id: 'ipa', label: IS_MAC ? 'Flutter iOS IPA' : 'Flutter iOS IPA（仅 macOS）' },
       { id: 'web', label: 'Flutter Web Build' },
     );
 
@@ -373,25 +382,12 @@ export function inspectPackageProfile(target: RunnableTarget, worktreePath?: str
   };
 }
 
-function killProcessGroup(child: ChildProcess | undefined, signal: NodeJS.Signals): void {
-  if (!child || child.exitCode !== null || child.killed) return;
-  try {
-    if (child.pid) {
-      process.kill(-child.pid, signal);
-      return;
-    }
-  } catch {
-    // fallback
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // ignore
-  }
+function killProcessGroup(child: ChildProcess | undefined, signal: NodeJS.Signals, sync = false): void {
+  killProcessTree(child, signal, sync);
 }
 
 function scanArtifactsInDirs(rootPath: string, dirs: string[], startedAtMs: number): PackageArtifact[] {
-  const exts = new Set(['.apk', '.aab', '.ipa', '.dmg', '.zip', '.xcarchive']);
+  const exts = new Set(['.apk', '.aab', '.ipa', '.dmg', '.zip', '.xcarchive', '.exe', '.msix']);
   const results: PackageArtifact[] = [];
   const seen = new Set<string>();
 
@@ -432,7 +428,7 @@ function scanArtifactsInDirs(rootPath: string, dirs: string[], startedAtMs: numb
         seen.add(full);
         const hardened = /已加固|hardened/i.test(name);
         const relPath = relative(rootPath, full);
-        const chMatch = relPath.match(/channels\/([^/]+)\//);
+        const chMatch = relPath.match(/channels[\\/]([^\\/]+)[\\/]/);
         results.push({
           name,
           path: full,
@@ -511,14 +507,14 @@ export class PackageManagerRunner {
   private seq = 1;
 
   constructor() {
-    const cleanup = () => {
+    const cleanup = (sync = false) => {
       for (const j of this.jobs.values()) {
-        killProcessGroup(j.activeChild, 'SIGTERM');
+        killProcessGroup(j.activeChild, 'SIGTERM', sync);
       }
     };
-    process.once('SIGTERM', cleanup);
-    process.once('SIGINT', cleanup);
-    process.once('exit', cleanup);
+    process.once('SIGTERM', () => cleanup(false));
+    process.once('SIGINT', () => cleanup(false));
+    process.once('exit', () => cleanup(true));
   }
 
   listJobs(): PackageJobSummary[] {
@@ -698,11 +694,11 @@ export class PackageManagerRunner {
       return { ok: false, message: `路径不存在: ${targetPath}` };
     }
     if (action === 'reveal') {
-      await execFileAsync('open', ['-R', targetPath], { timeout: 5000, env: getEnhancedEnv() });
-      return { ok: true, message: `已在 Finder 中显示 ${basename(targetPath)}` };
+      await revealInFileManager(targetPath);
+      return { ok: true, message: `已在 ${getFileManagerLabel()} 中显示 ${basename(targetPath)}` };
     }
     if (action === 'open_dir') {
-      await execFileAsync('open', [targetPath], { timeout: 5000, env: getEnhancedEnv() });
+      await openDirectory(targetPath);
       return { ok: true, message: `已打开目录 ${targetPath}` };
     }
     // install_apk via adb
@@ -713,12 +709,12 @@ export class PackageManagerRunner {
         ? ['-s', deviceId, 'install', '-r', targetPath]
         : ['install', '-r', targetPath];
     try {
-      const { stdout, stderr } = await execFileAsync(adb, args, {
+      const { stdout, stderr } = await execCommandAsync(adb, args, {
         timeout: 90_000,
         env: getEnhancedEnv(),
       });
       const out = `${stdout}\n${stderr}`.trim();
-      return { ok: true, message: `已安装 ${basename(targetPath)}：${out.split('\n').pop() || 'Success'}` };
+      return { ok: true, message: `已安装 ${basename(targetPath)}：${out.split(/\r?\n/).pop() || 'Success'}` };
     } catch (err) {
       const msg = String((err as { stderr?: string; message?: string })?.stderr || (err as Error).message);
       return { ok: false, message: `APK 安装失败：${msg.slice(0, 300)}` };
@@ -821,6 +817,10 @@ export class PackageManagerRunner {
 
     const buildChannelsPath = join(job.targetPath, 'scripts', 'build_channels.sh');
     const buildDefaultPath = join(job.targetPath, 'scripts', 'build_default_apk.sh');
+    const bashBin = findExecutable('bash') || (IS_WINDOWS ? undefined : 'bash');
+    if (!bashBin) {
+      throw new Error('Windows 执行项目渠道 Shell 脚本需要安装 Git Bash（请安装 Git for Windows 并确保 bash.exe 可用）');
+    }
 
     for (let i = 0; i < batches.length; i++) {
       if (job.cancelled) return;
@@ -832,7 +832,7 @@ export class PackageManagerRunner {
       if (profile.supportsVersionFlag && existsSync(buildChannelsPath)) {
         await this.runStep(
           job,
-          'bash',
+          bashBin,
           ['scripts/build_channels.sh', `--env=${envName}`, `--version=${batch.version}`, '-Only', chArg],
           {
             ...baseEnv,
@@ -841,13 +841,13 @@ export class PackageManagerRunner {
           },
         );
       } else if (batch.channels.length === 1 && batch.channels[0] === 'default' && existsSync(buildDefaultPath)) {
-        await this.runStep(job, 'bash', ['scripts/build_default_apk.sh'], {
+        await this.runStep(job, bashBin, ['scripts/build_default_apk.sh'], {
           ...baseEnv,
           BUILD_NAME: parsed.buildName,
           BUILD_NUMBER: parsed.buildNumber,
         });
       } else if (existsSync(buildChannelsPath)) {
-        await this.runStep(job, 'bash', ['scripts/build_channels.sh', '-Only', chArg], {
+        await this.runStep(job, bashBin, ['scripts/build_channels.sh', '-Only', chArg], {
           ...baseEnv,
           BUILD_NAME: parsed.buildName,
           BUILD_NUMBER: parsed.buildNumber,
@@ -864,7 +864,7 @@ export class PackageManagerRunner {
       job.currentStep = `执行市场加固：${hardenArg}`;
       await this.runStep(
         job,
-        'bash',
+        bashBin,
         [
           'scripts/build_market_hardened_channels.sh',
           '--skip-build',
@@ -884,13 +884,6 @@ export class PackageManagerRunner {
     buildName: string,
     buildNumber: string,
   ): Promise<void> {
-    const { command: flutterBin, prefixArgs } = resolveFlutterCommand(job.targetPath);
-    if (!opts.skipClean) {
-      job.currentStep = '执行 flutter clean...';
-      await this.runStep(job, flutterBin, [...prefixArgs, 'clean'], {});
-      if (job.cancelled) return;
-    }
-
     const sub =
       job.format === 'aab'
         ? 'appbundle'
@@ -898,7 +891,23 @@ export class PackageManagerRunner {
           ? 'ipa'
           : job.format === 'web'
             ? 'web'
-            : 'apk';
+            : job.format === 'windows'
+              ? 'windows'
+              : 'apk';
+
+    if (sub === 'ipa' && !IS_MAC) {
+      throw new Error('Flutter iOS IPA 打包仅支持在 macOS 上运行（需要 Xcode）');
+    }
+    if (sub === 'windows' && !IS_WINDOWS) {
+      throw new Error('Flutter Windows 桌面打包仅支持在 Windows 上运行');
+    }
+
+    const { command: flutterBin, prefixArgs } = resolveFlutterCommand(job.targetPath);
+    if (!opts.skipClean) {
+      job.currentStep = '执行 flutter clean...';
+      await this.runStep(job, flutterBin, [...prefixArgs, 'clean'], {});
+      if (job.cancelled) return;
+    }
 
     const args = [...prefixArgs, 'build', sub, '--release'];
     if (buildName) args.push(`--build-name=${buildName}`);
@@ -928,8 +937,7 @@ export class PackageManagerRunner {
     buildNumber: string,
   ): Promise<void> {
     const mod = opts.androidModule || job.target.androidModules?.[0] || 'app';
-    const gradlew = join(job.targetPath, 'gradlew');
-    const cmd = existsSync(gradlew) ? './gradlew' : findExecutable('gradle') || 'gradle';
+    const cmd = resolveGradleCommand(job.targetPath);
     const task = `:${mod}:${job.format || 'assembleRelease'}`;
     const args: string[] = [];
     if (!opts.skipClean) args.push('clean');
@@ -948,6 +956,9 @@ export class PackageManagerRunner {
     buildName: string,
     buildNumber: string,
   ): Promise<void> {
+    if (!IS_MAC) {
+      throw new Error('iOS Xcode 打包仅支持在 macOS 上运行');
+    }
     const xcodebuild = findExecutable('xcodebuild');
     if (!xcodebuild) throw new Error('未找到 xcodebuild（需要安装 Xcode 命令行工具）');
     let scheme = opts.iosScheme;
@@ -991,6 +1002,8 @@ export class PackageManagerRunner {
         join(root, 'build', 'app', 'outputs', 'flutter-apk'),
         join(root, 'build', 'app', 'outputs', 'bundle'),
         join(root, 'build', 'ios', 'ipa'),
+        join(root, 'build', 'windows', 'x64', 'runner', 'Release'),
+        join(root, 'build', 'windows', 'runner', 'Release'),
       ];
     }
     if (job.target.kind === 'android') {
@@ -1011,10 +1024,10 @@ export class PackageManagerRunner {
   ): Promise<void> {
     this.appendLog(job, `$ ${cmd} ${args.join(' ')}`, 'command');
     return new Promise((resolve, reject) => {
-      const child = spawn(cmd, args, {
+      const child = spawnCommand(cmd, args, {
         cwd: job.targetPath,
         env: getEnhancedEnv(extraEnv),
-        detached: true,
+        managedGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       job.activeChild = child;

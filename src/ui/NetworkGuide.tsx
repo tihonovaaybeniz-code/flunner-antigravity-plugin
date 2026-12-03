@@ -15,10 +15,13 @@ export type NetCaptureAction =
   | 'ios_sim_ca'
   | 'mac_proxy_on'
   | 'mac_proxy_off'
+  | 'system_proxy_on'
+  | 'system_proxy_off'
   | 'reveal_ca';
 
 interface NetworkGuideProps {
   mode: 'drawer' | 'inline';
+  hostPlatform?: string;
   activeSession?: SessionSummary;
   selectedKind?: ProjectKind;
   activeDevice?: DeviceInfo;
@@ -62,6 +65,7 @@ interface GuideStep {
 
 export function NetworkGuide({
   mode,
+  hostPlatform = 'darwin',
   activeSession,
   selectedKind,
   activeDevice,
@@ -71,6 +75,13 @@ export function NetworkGuide({
   onOpenRsa,
   onClose,
 }: NetworkGuideProps) {
+  const isMacHost = hostPlatform === 'darwin';
+  const isWindowsHost = hostPlatform === 'win32';
+  const fileManagerLabel = isMacHost ? 'Finder' : isWindowsHost ? '资源管理器' : '文件管理器';
+  const hostName = isMacHost ? 'Mac' : isWindowsHost ? 'Windows 电脑' : '电脑';
+  const systemProxyName = isMacHost ? 'macOS 系统代理' : isWindowsHost ? 'Windows 系统代理' : '系统代理';
+  const systemProxyShort = isMacHost ? 'macOS 代理' : isWindowsHost ? 'Windows 代理' : '系统代理';
+
   const effectiveKind = activeSession?.kind || selectedKind;
   const inferredTab = resolveDefaultGuideKind(effectiveKind, activeDevice);
   const [guideTab, setGuideTab] = useState<NetGuideKind>(inferredTab);
@@ -93,7 +104,7 @@ export function NetworkGuide({
   const buildSteps = (tab: NetGuideKind): { summary: string; steps: GuideStep[]; tip?: string } => {
     if (tab === 'ios-device') {
       return {
-        summary: 'iOS 真机流量不经过 Mac 系统代理，需通过局域网代理 + 根证书信任抓包（首次配置 CA 证书后长期有效）：',
+        summary: `iOS 真机流量不经过 ${hostName} 系统代理，需通过局域网代理 + 根证书信任抓包（首次配置 CA 证书后长期有效）：`,
         steps: [
           {
             title: '开启本地抓包代理',
@@ -127,19 +138,21 @@ export function NetworkGuide({
           {
             title: '在 iPhone 配置 Wi-Fi 手动代理',
             desc: proxyActive
-              ? `确保 iPhone 与 Mac 在同一 Wi-Fi，进入「设置 → Wi-Fi → 当前网络 (i) → 配置代理 → 手动」，服务器填 ${cap?.proxyHost || 'Mac局域网IP'}，端口填 ${proxyPort}`
-              : '确保 iPhone 与 Mac 在同一 Wi-Fi，进入「设置 → Wi-Fi → 当前网络 (i) → 配置代理 → 手动」填入开启代理后显示的局域网 IP 和端口',
+              ? `确保 iPhone 与 ${hostName} 在同一 Wi-Fi，进入「设置 → Wi-Fi → 当前网络 (i) → 配置代理 → 手动」，服务器填 ${cap?.proxyHost || '电脑局域网IP'}，端口填 ${proxyPort}`
+              : `确保 iPhone 与 ${hostName} 在同一 Wi-Fi，进入「设置 → Wi-Fi → 当前网络 (i) → 配置代理 → 手动」填入开启代理后显示的局域网 IP 和端口`,
           },
           {
             title: '安装并信任 HTTPS 根证书（仅首次需要）',
-            desc: '将 flunner-ca.crt 隔空投送（AirDrop）到 iPhone 安装描述文件，再到「设置 → 通用 → 关于本机 → 证书信任设置」打开信任开关',
+            desc: isMacHost
+              ? '将 flunner-ca.crt 隔空投送（AirDrop）到 iPhone 安装描述文件，再到「设置 → 通用 → 关于本机 → 证书信任设置」打开信任开关'
+              : '将 flunner-ca.crt 传输到 iPhone 并安装描述文件，再到「设置 → 通用 → 关于本机 → 证书信任设置」打开信任开关',
             actionNode: hasSession ? (
               <button
                 type="button"
                 className="btn btn-sm"
                 onClick={() => onAction('reveal_ca')}
               >
-                <span>在 Finder 中打开 CA 证书</span>
+                <span>在 {fileManagerLabel} 中打开 CA 证书</span>
               </button>
             ) : undefined,
           },
@@ -149,6 +162,50 @@ export function NetworkGuide({
     }
 
     if (tab === 'ios-sim') {
+      if (!isMacHost) {
+        return {
+          summary: 'iOS 模拟器（Xcode Simulator）仅支持在 macOS 上运行；当前系统支持通过本机系统代理抓取桌面/本地 HTTP 流量：',
+          steps: [
+            {
+              title: '开启本地抓包代理',
+              desc: proxyActive
+                ? `代理已运行（127.0.0.1:${proxyPort}）`
+                : '启动 Flunner 内置 HTTP/HTTPS MITM 代理服务器',
+              done: proxyActive,
+              actionNode: hasSession && !proxyActive ? (
+                <button
+                  type="button"
+                  className="btn btn-accent btn-sm"
+                  disabled={busyAction === 'net:start_proxy'}
+                  onClick={() => onAction('start_proxy', { httpsMitm: true })}
+                >
+                  <IconRadio size={11} />
+                  <span>{busyAction === 'net:start_proxy' ? '启动中...' : '开启本地代理'}</span>
+                </button>
+              ) : undefined,
+            },
+            {
+              title: `临时开启 ${systemProxyName}`,
+              desc: cap?.systemProxyEnabled
+                ? `${systemProxyName}已接管至本地端口，停止代理或退出会话时会自动还原`
+                : `开启 ${systemProxyName} 后可捕获走系统代理的 HTTP/HTTPS 流量`,
+              done: Boolean(cap?.systemProxyEnabled),
+              actionNode: hasSession && proxyActive && isWindowsHost ? (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${cap?.systemProxyEnabled ? '' : 'btn-accent'}`}
+                  disabled={busyAction.startsWith('net:mac_proxy') || busyAction.startsWith('net:system_proxy')}
+                  onClick={() => onAction(cap?.systemProxyEnabled ? 'system_proxy_off' : 'system_proxy_on')}
+                >
+                  <span>{cap?.systemProxyEnabled ? `关闭 ${systemProxyShort}` : `开启 ${systemProxyShort}`}</span>
+                </button>
+              ) : undefined,
+            },
+          ],
+          tip: '如需抓取 iOS 真机流量，请切换到「iOS 真机」标签页，配置局域网 Wi-Fi 代理即可（跨平台可用）。',
+        };
+      }
+
       return {
         summary: 'iOS 模拟器共用 Mac 宿主机网络，Flunner 可自动安装 CA 证书并一键临时切换系统代理（停止自动还原）：',
         steps: [
@@ -193,8 +250,8 @@ export function NetworkGuide({
               <button
                 type="button"
                 className={`btn btn-sm ${cap?.systemProxyEnabled ? '' : 'btn-accent'}`}
-                disabled={busyAction.startsWith('net:mac_proxy')}
-                onClick={() => onAction(cap?.systemProxyEnabled ? 'mac_proxy_off' : 'mac_proxy_on')}
+                disabled={busyAction.startsWith('net:mac_proxy') || busyAction.startsWith('net:system_proxy')}
+                onClick={() => onAction(cap?.systemProxyEnabled ? 'system_proxy_off' : 'system_proxy_on')}
               >
                 <span>{cap?.systemProxyEnabled ? '关闭 macOS 代理' : '开启 macOS 代理'}</span>
               </button>

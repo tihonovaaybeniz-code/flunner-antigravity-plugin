@@ -11,7 +11,7 @@ import type {
   RunnableTarget,
   WorktreeInfo,
 } from '../shared/types.js';
-import { execFileAsync, getEnhancedEnv } from './env.js';
+import { execCommandAsync, getEnhancedEnv, IS_WINDOWS } from './env.js';
 import { discoverWorktrees, getGitRepoRoot, resolveEffectiveTargetPath } from './projects.js';
 
 const FIELD_SEP = '\x1f';
@@ -27,13 +27,19 @@ function canonicalPath(p: string): string {
   }
 }
 
+function pathsEqual(a: string, b: string): boolean {
+  const ca = canonicalPath(a).replace(/[\\/]+$/, '');
+  const cb = canonicalPath(b).replace(/[\\/]+$/, '');
+  return IS_WINDOWS ? ca.toLowerCase() === cb.toLowerCase() : ca === cb;
+}
+
 async function runGit(
   cwd: string,
   args: string[],
   timeout = 8000,
   maxBuffer = 8 * 1024 * 1024,
 ): Promise<{ stdout: string; stderr: string }> {
-  return execFileAsync('git', ['-C', cwd, ...args], {
+  return execCommandAsync('git', ['-C', cwd, ...args], {
     timeout,
     maxBuffer,
     env: getEnhancedEnv({
@@ -46,7 +52,7 @@ function extractGitError(err: unknown): string {
   const e = err as { stderr?: string; stdout?: string; message?: string };
   const raw = (e?.stderr || e?.stdout || e?.message || 'Git 命令执行失败').trim();
   const lines = raw
-    .split('\n')
+    .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
   return lines.slice(0, 4).join(' · ') || 'Git 命令执行失败';
@@ -130,7 +136,7 @@ function parsePorcelainStatus(stdout: string): {
   unstagedCount: number;
   untrackedCount: number;
 } {
-  const lines = stdout.split('\n').filter((l) => l.length >= 3);
+  const lines = stdout.split(/\r?\n/).filter((l) => l.length >= 3);
   const changes: GitWorkingChange[] = [];
   let stagedCount = 0;
   let unstagedCount = 0;
@@ -230,7 +236,7 @@ function parseCommitSummaryRecords(stdout: string): GitCommitSummary[] {
 async function getDirtyCountFast(wtPath: string): Promise<number | undefined> {
   try {
     const { stdout } = await runGit(wtPath, ['status', '--porcelain', '--untracked-files=normal'], 1500);
-    return stdout.split('\n').filter((l) => l.length >= 3).length;
+    return stdout.split(/\r?\n/).filter((l) => l.length >= 3).length;
   } catch {
     return undefined;
   }
@@ -417,9 +423,8 @@ export async function getGitRepoOverview(
   );
 
   // Sync active worktree dirty count accurately with parsed status
-  const canonActive = canonicalPath(activeRepoRoot);
   const syncedWorktrees = worktreesWithDirty.map((wt) =>
-    canonicalPath(wt.path) === canonActive
+    pathsEqual(wt.path, activeRepoRoot)
       ? { ...wt, dirtyCount: statusParsed.dirtyCount, branch: currentBranch, head: headSha || wt.head }
       : wt,
   );
@@ -563,8 +568,7 @@ export async function removeGitWorktree(opts: {
   if (!overview.isGitRepo) {
     return { ok: false, message: '当前目录不是 Git 仓库' };
   }
-  const canonTarget = canonicalPath(opts.worktreePath);
-  const found = overview.worktrees.find((w) => canonicalPath(w.path) === canonTarget);
+  const found = overview.worktrees.find((w) => pathsEqual(w.path, opts.worktreePath));
   if (!found) {
     return { ok: false, message: '未找到目标工作树记录' };
   }
@@ -652,7 +656,7 @@ export async function switchGitBranch(opts: {
     if (existingLocal) {
       if (
         existingLocal.checkedOutWorktreePath &&
-        canonicalPath(existingLocal.checkedOutWorktreePath) !== canonCwd
+        !pathsEqual(existingLocal.checkedOutWorktreePath, canonCwd)
       ) {
         return {
           ok: false,
@@ -685,7 +689,7 @@ export async function switchGitBranch(opts: {
   const existing = overview.localBranches.find((b) => b.name === branch);
   if (
     existing?.checkedOutWorktreePath &&
-    canonicalPath(existing.checkedOutWorktreePath) !== canonCwd
+    !pathsEqual(existing.checkedOutWorktreePath, canonCwd)
   ) {
     return {
       ok: false,
@@ -912,7 +916,7 @@ function truncateDiff(raw: string): { diff: string; truncated: boolean } {
     text = text.slice(0, MAX_DIFF_BYTES);
     truncated = true;
   }
-  const lines = text.split('\n');
+  const lines = text.split(/\r?\n/);
   if (lines.length > MAX_DIFF_LINES) {
     text = lines.slice(0, MAX_DIFF_LINES).join('\n');
     truncated = true;
@@ -966,7 +970,7 @@ export async function getGitCommitDetail(opts: {
 
     // Parse numstat map
     const statMap = new Map<string, { additions?: number; deletions?: number; isBinary?: boolean }>();
-    for (const line of numstatRes.stdout.split('\n')) {
+    for (const line of numstatRes.stdout.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const parts = line.split('\t');
       if (parts.length < 3) continue;
@@ -989,7 +993,7 @@ export async function getGitCommitDetail(opts: {
     const files: GitCommitFileChange[] = [];
     let totalAdditions = 0;
     let totalDeletions = 0;
-    for (const line of nameStatusRes.stdout.split('\n')) {
+    for (const line of nameStatusRes.stdout.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const parts = line.split('\t');
       if (parts.length < 2) continue;
@@ -1072,7 +1076,7 @@ export async function getGitWorkingDiff(opts: {
           truncated: false,
         };
       }
-      const lines = buf.toString('utf-8').split('\n');
+      const lines = buf.toString('utf-8').split(/\r?\n/);
       const truncated = lines.length > 400;
       const shown = lines.slice(0, 400);
       const header = [

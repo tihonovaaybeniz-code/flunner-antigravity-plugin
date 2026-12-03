@@ -145,6 +145,7 @@ async function main(): Promise<void> {
     }
 
     return {
+      hostPlatform: process.platform,
       projects,
       devices,
       sessions,
@@ -539,7 +540,7 @@ async function main(): Promise<void> {
     {
       title: 'Configure Multi-Platform Network Capture',
       description:
-        'Start/stop multi-platform network capture channels for any session: Web Browser CDP (launch or attach), Local HTTP/HTTPS MITM Proxy, Android ADB proxy, iOS Simulator CA cert, or macOS system proxy.',
+        'Start/stop multi-platform network capture channels for any session: Web Browser CDP (launch or attach), Local HTTP/HTTPS MITM Proxy, Android ADB proxy, iOS Simulator CA cert, or macOS/Windows system proxy.',
       inputSchema: {
         sessionId: z.string().describe('Target runtime session ID.'),
         action: z.enum([
@@ -553,6 +554,8 @@ async function main(): Promise<void> {
           'ios_sim_ca',
           'mac_proxy_on',
           'mac_proxy_off',
+          'system_proxy_on',
+          'system_proxy_off',
           'reveal_ca',
         ]),
         url: z.string().optional().describe('Optional URL for launch_cdp or endpoint/port for attach_cdp.'),
@@ -561,6 +564,7 @@ async function main(): Promise<void> {
         configureAndroidAdb: z.boolean().optional(),
         installIosSimCa: z.boolean().optional(),
         enableMacSystemProxy: z.boolean().optional(),
+        enableSystemProxy: z.boolean().optional(),
       },
     },
     async (args) => {
@@ -582,6 +586,7 @@ async function main(): Promise<void> {
             configureAndroidAdb: args.configureAndroidAdb,
             installIosSimCa: args.installIosSimCa,
             enableMacSystemProxy: args.enableMacSystemProxy,
+            enableSystemProxy: args.enableSystemProxy,
           });
           break;
         case 'stop_proxy':
@@ -1111,7 +1116,7 @@ async function main(): Promise<void> {
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const resolved = resolve(args.folderPath.replace(/^~/, homedir()));
+      const resolved = resolve(args.folderPath.replace(/^~(?=$|[\\/])/, homedir()));
       if (!existsSync(resolved)) {
         return asTextResult(`Directory does not exist: ${resolved}`, { ok: false }, true);
       }
@@ -1564,6 +1569,8 @@ async function main(): Promise<void> {
           'ios_sim_ca',
           'mac_proxy_on',
           'mac_proxy_off',
+          'system_proxy_on',
+          'system_proxy_off',
           'reveal_ca',
         ]),
         url: z.string().optional(),
@@ -1572,6 +1579,7 @@ async function main(): Promise<void> {
         configureAndroidAdb: z.boolean().optional(),
         installIosSimCa: z.boolean().optional(),
         enableMacSystemProxy: z.boolean().optional(),
+        enableSystemProxy: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -1594,6 +1602,7 @@ async function main(): Promise<void> {
             configureAndroidAdb: args.configureAndroidAdb,
             installIosSimCa: args.installIosSimCa,
             enableMacSystemProxy: args.enableMacSystemProxy,
+            enableSystemProxy: args.enableSystemProxy,
           });
           break;
         case 'stop_proxy':
