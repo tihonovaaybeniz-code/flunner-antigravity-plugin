@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "workbench": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/bin/server.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}",
+        "--ui-html",
+        "${PLUGIN_ROOT}/ui/app.html"
+      ]
+    }
+  }
+}

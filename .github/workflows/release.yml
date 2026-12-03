@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build server & UI
+        run: npm run build
+
+      - name: Verify bundle & create release archives
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist
+          cp -R plugin release-dist/plugin
+
+          tar -czf "release-dist/flunner-plugin-${RELEASE_TAG}.tar.gz" -C release-dist plugin
+          (cd release-dist && zip -rq "flunner-plugin-${RELEASE_TAG}.zip" plugin)
+          (cd release-dist && sha256sum "flunner-plugin-${RELEASE_TAG}.tar.gz" "flunner-plugin-${RELEASE_TAG}.zip" > SHA256SUMS.txt)
+          ls -lh release-dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.RELEASE_TAG;
+            const repo = process.env.GITHUB_REPOSITORY;
+            const notes = [
+              `## Flunner Workbench for Antigravity (${tag})`,
+              "",
+              "### 一键安装（终端）",
+              "```bash",
+              `curl -fsSL https://raw.githubusercontent.com/${repo}/main/install.sh | bash -s -- --version ${tag}`,
+              "```",
+              "",
+              "### 一键安装（复制提示词发给 Antigravity / AI Agent）",
+              "```text",
+              `请帮我安装 Flunner Antigravity 插件 ${tag}：`,
+              `执行 curl -fsSL https://raw.githubusercontent.com/${repo}/main/install.sh | bash -s -- --version ${tag}，校验 ~/.gemini/config/plugins/flunner 安装完整性，并给我提供 [Flunner](customization://flunner) 链接以便启用。`,
+              "```",
+              "",
+              "### 附件说明",
+              `- \`flunner-plugin-${tag}.tar.gz\` / \`.zip\`：预构建的完整 Antigravity 插件包（解压到 \`~/.gemini/config/plugins/flunner\` 即可使用）`,
+              "- `SHA256SUMS.txt`：校验和文件",
+              ""
+            ].join("\n");
+            fs.writeFileSync("release-notes.md", notes, "utf8");
+          '
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              "release-dist/flunner-plugin-${RELEASE_TAG}.tar.gz" \
+              "release-dist/flunner-plugin-${RELEASE_TAG}.zip" \
+              "release-dist/SHA256SUMS.txt" \
+              --clobber
+            gh release edit "${RELEASE_TAG}" --notes-file release-notes.md
+          else
+            gh release create "${RELEASE_TAG}" \
+              "release-dist/flunner-plugin-${RELEASE_TAG}.tar.gz" \
+              "release-dist/flunner-plugin-${RELEASE_TAG}.zip" \
+              "release-dist/SHA256SUMS.txt" \
+              --title "Flunner ${RELEASE_TAG}" \
+              --notes-file release-notes.md
+          fi

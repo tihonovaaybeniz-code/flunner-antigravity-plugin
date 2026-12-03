@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "flunner",
+  "displayName": "Flunner",
+  "version": "0.1.0",
+  "description": "Multi-platform project workbench inside Antigravity for Flutter, Web, Android, and iOS: run, hot reload, live logs, Dart VM Service network inspector, multi-channel packaging, Git worktrees, and AI debugging.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Flunner 工作台并列出我当前的项目",
+    "用 Flunner 在可用模拟器上运行当前 Flutter 项目并查看实时日志",
+    "检查 Flunner 中最近的控制台报错和失败网络请求并定位根因"
+  ],
+  "author": {
+    "name": "tihonovaaybeniz-code"
+  },
+  "license": "MIT",
+  "keywords": ["flutter", "web", "android", "ios", "runner", "workbench", "network-inspector", "antigravity"]
+}

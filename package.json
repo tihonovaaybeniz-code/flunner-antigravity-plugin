@@ -1,0 +1,33 @@
+{
+  "name": "flunner-antigravity-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:server": "esbuild src/server/index.ts --bundle --platform=node --format=esm --target=node20 --outfile=plugin/bin/server.mjs --banner:js=\"import { createRequire as __flunnerCreateRequire } from 'node:module'; const require = __flunnerCreateRequire(import.meta.url);\"",
+    "build:ui": "vite build",
+    "build": "npm run build:server && npm run build:ui",
+    "deploy": "npm run build && rm -rf ~/.gemini/config/plugins/flunner && cp -R plugin ~/.gemini/config/plugins/flunner",
+    "typecheck": "tsc --noEmit",
+    "validate": "agy plugin validate --strict ./plugin"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.18.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.5.14",
+    "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

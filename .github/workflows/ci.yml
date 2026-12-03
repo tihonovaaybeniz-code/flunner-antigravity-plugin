@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Typecheck, Build & Verify Plugin
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build server & UI
+        run: npm run build
+
+      - name: Check install script syntax
+        run: bash -n install.sh
+
+      - name: Verify plugin bundle & skills integrity
+        run: |
+          set -euo pipefail
+          for f in \
+            plugin/plugin.json \
+            plugin/mcp_config.json \
+            plugin/bin/server.mjs \
+            plugin/ui/app.html \
+            plugin/skills/flunner/SKILL.md \
+            plugin/assets/logo.svg \
+            skills/flunner/SKILL.md \
+            skills/flunner-install/SKILL.md
+          do
+            if [[ ! -s "$f" ]]; then
+              echo "Missing or empty required file: $f" >&2
+              exit 1
+            fi
+          done
+
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const manifest = JSON.parse(fs.readFileSync("plugin/plugin.json", "utf8"));
+            const mcp = JSON.parse(fs.readFileSync("plugin/mcp_config.json", "utf8"));
+            if (!manifest.name || !manifest.version) {
+              throw new Error("plugin.json must define name and version");
+            }
+            if (pkg.version !== manifest.version) {
+              throw new Error(`Version mismatch: package.json (${pkg.version}) != plugin/plugin.json (${manifest.version})`);
+            }
+            if (!mcp.mcpServers || !mcp.mcpServers.workbench) {
+              throw new Error("plugin/mcp_config.json missing mcpServers.workbench");
+            }
+            console.log(`Verified plugin ${manifest.name}@${manifest.version}`);
+          '
+
+          diff -u plugin/skills/flunner/SKILL.md skills/flunner/SKILL.md
+
+      - name: Upload built plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flunner-plugin-bundle
+          path: plugin/
+          retention-days: 14
