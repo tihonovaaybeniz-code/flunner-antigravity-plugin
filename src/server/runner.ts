@@ -1,8 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
   DeviceInfo,
   LogEntry,
@@ -24,13 +24,28 @@ import {
   launchAndroidEmulator,
 } from './devices.js';
 import {
-  execFileAsync,
+  execCommandAsync,
   findExecutable,
   getEnhancedEnv,
+  getFileManagerLabel,
+  getSystemProxyLabel,
+  IS_MAC,
+  IS_WINDOWS,
+  killProcessTree,
+  openDirectory,
+  openExternalUrl,
   resolveFlutterCommand,
+  resolveGradleCommand,
+  revealInFileManager,
+  spawnCommand,
   stripAnsi,
 } from './env.js';
-import { loadIosSchemes, resolveEffectiveTargetPath } from './projects.js';
+import {
+  loadIosSchemes,
+  normalizeForCompare,
+  pathsEqual,
+  resolveEffectiveTargetPath,
+} from './projects.js';
 import type { RsaKeyStore } from './networkCrypto.js';
 import { LocalNetworkProxy, ProxyCaManager } from './networkProxy.js';
 import { VmServiceInspector } from './vmService.js';
@@ -44,6 +59,7 @@ export interface RunOptions {
   configName?: string; // launch.json config name / web script / android module / ios scheme
   extraArgs?: string[];
   worktreePath?: string;
+  replaceOtherDevices?: boolean;
 }
 
 interface ManagedSession {
@@ -79,6 +95,7 @@ interface ManagedSession {
   cdpInspector?: CdpNetworkInspector;
   proxy?: LocalNetworkProxy;
   stoppingForceCount: number;
+  buildLockRelease?: () => void;
 }
 
 interface ManagedMaintenanceTask {
@@ -135,26 +152,15 @@ function classifyLogLine(line: string, isStderr = false): { level: LogLevel; isH
   return { level: 'info', isHttp };
 }
 
-function killProcessGroup(child: ChildProcess | undefined, signal: NodeJS.Signals): void {
-  if (!child || child.exitCode !== null || child.killed) return;
-  try {
-    if (child.pid) {
-      process.kill(-child.pid, signal);
-      return;
-    }
-  } catch {
-    // fallback to direct kill
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // ignore
-  }
+function killProcessGroup(child: ChildProcess | undefined, signal: NodeJS.Signals, sync = false): void {
+  killProcessTree(child, signal, sync);
 }
 
 export class RunnerManager {
   private sessions = new Map<string, ManagedSession>();
   private sessionSeq = 1;
+  private slotLocks = new Map<string, Promise<unknown>>();
+  private platformBuildQueues = new Map<string, Promise<void>>();
   private maintenanceTasks = new Map<string, ManagedMaintenanceTask>();
   private maintenanceSeq = 1;
   private readonly caManager: ProxyCaManager;
@@ -164,22 +170,22 @@ export class RunnerManager {
     dataDir?: string,
   ) {
     this.caManager = new ProxyCaManager(dataDir || join(tmpdir(), 'flunner-data'));
-    const cleanup = () => {
+    const cleanup = (sync = false) => {
       for (const s of this.sessions.values()) {
         s.vmInspector.disconnect();
         s.nodeHook?.stop();
         s.cdpInspector?.disconnect();
         void s.proxy?.stop();
-        killProcessGroup(s.child, 'SIGTERM');
-        killProcessGroup(s.auxChild, 'SIGTERM');
+        killProcessGroup(s.child, 'SIGTERM', sync);
+        killProcessGroup(s.auxChild, 'SIGTERM', sync);
       }
       for (const m of this.maintenanceTasks.values()) {
-        killProcessGroup(m.child, 'SIGTERM');
+        killProcessGroup(m.child, 'SIGTERM', sync);
       }
     };
-    process.once('SIGTERM', cleanup);
-    process.once('SIGINT', cleanup);
-    process.once('exit', cleanup);
+    process.once('SIGTERM', () => cleanup(false));
+    process.once('SIGINT', () => cleanup(false));
+    process.once('exit', () => cleanup(true));
   }
 
   redecryptAllSessions(): void {
@@ -192,8 +198,20 @@ export class RunnerManager {
     return Array.from(this.sessions.values())
       .map((s) => this.toSummary(s))
       .sort((a, b) => {
-        const aActive = a.status === 'running' || a.status === 'starting' || a.status === 'reloading' ? 1 : 0;
-        const bActive = b.status === 'running' || b.status === 'starting' || b.status === 'reloading' ? 1 : 0;
+        const aActive =
+          a.status === 'running' ||
+          a.status === 'starting' ||
+          a.status === 'reloading' ||
+          a.status === 'stopping'
+            ? 1
+            : 0;
+        const bActive =
+          b.status === 'running' ||
+          b.status === 'starting' ||
+          b.status === 'reloading' ||
+          b.status === 'stopping'
+            ? 1
+            : 0;
         if (aActive !== bActive) return bActive - aActive;
         return b.startedAt - a.startedAt;
       });
@@ -438,6 +456,7 @@ export class RunnerManager {
       configureAndroidAdb?: boolean;
       installIosSimCa?: boolean;
       enableMacSystemProxy?: boolean;
+      enableSystemProxy?: boolean;
     } = {},
   ): Promise<{ ok: boolean; message: string; capture?: NetworkCaptureState }> {
     const s = this.sessions.get(sessionId);
@@ -475,8 +494,9 @@ export class RunnerManager {
         }
       }
 
-      if (opts.enableMacSystemProxy) {
-        const r = await s.proxy.enableMacSystemProxy();
+      if (opts.enableSystemProxy || opts.enableMacSystemProxy) {
+        await this.disableOtherSystemProxies(s.id);
+        const r = await s.proxy.enableSystemProxy();
         notes.push(r.message);
       }
 
@@ -506,16 +526,24 @@ export class RunnerManager {
 
   async configureProxyDevice(
     sessionId: string,
-    action: 'android_adb_on' | 'android_adb_off' | 'ios_sim_ca' | 'mac_proxy_on' | 'mac_proxy_off' | 'reveal_ca',
+    action:
+      | 'android_adb_on'
+      | 'android_adb_off'
+      | 'ios_sim_ca'
+      | 'mac_proxy_on'
+      | 'mac_proxy_off'
+      | 'system_proxy_on'
+      | 'system_proxy_off'
+      | 'reveal_ca',
   ): Promise<{ ok: boolean; message: string; capture?: NetworkCaptureState }> {
     const s = this.sessions.get(sessionId);
     if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
 
     if (action === 'reveal_ca') {
       const ca = await this.caManager.ensureCa();
-      if (!ca) return { ok: false, message: '无法生成 CA 证书（缺少 openssl）' };
-      await execFileAsync('open', ['-R', ca.certPath], { timeout: 5000, env: getEnhancedEnv() }).catch(() => {});
-      return { ok: true, message: `已在 Finder 中显示 CA 证书：${ca.certPath}`, capture: this.buildNetworkCaptureState(s) };
+      if (!ca) return { ok: false, message: '无法生成 CA 证书（缺少 openssl，Windows 可安装 Git for Windows 或 OpenSSL）' };
+      await revealInFileManager(ca.certPath).catch(() => {});
+      return { ok: true, message: `已在 ${getFileManagerLabel()} 中显示 CA 证书：${ca.certPath}`, capture: this.buildNetworkCaptureState(s) };
     }
 
     if (!s.proxy || !s.proxy.active) {
@@ -532,108 +560,271 @@ export class RunnerManager {
       return { ok: true, message: '已清除 Android ADB 代理', capture: this.buildNetworkCaptureState(s) };
     }
     if (action === 'ios_sim_ca') {
+      if (!IS_MAC) {
+        return { ok: false, message: 'iOS 模拟器证书安装仅支持 macOS' };
+      }
       const udid = s.iosSimUdid || (s.device?.platform === 'ios' && s.device.isEmulator ? s.device.udid || s.device.id : undefined);
       if (!udid) return { ok: false, message: '当前会话未绑定 iOS 模拟器（真机请导出 CA 证书后在设置中信任）' };
       const res = await s.proxy.installIosSimulatorCa(udid);
       return { ...res, capture: this.buildNetworkCaptureState(s) };
     }
-    if (action === 'mac_proxy_on') {
-      const res = await s.proxy.enableMacSystemProxy();
+    if (action === 'mac_proxy_on' || action === 'system_proxy_on') {
+      await this.disableOtherSystemProxies(s.id);
+      const res = await s.proxy.enableSystemProxy();
       return { ...res, capture: this.buildNetworkCaptureState(s) };
     }
-    if (action === 'mac_proxy_off') {
-      await s.proxy.disableMacSystemProxy();
-      return { ok: true, message: '已关闭 macOS 系统代理', capture: this.buildNetworkCaptureState(s) };
+    if (action === 'mac_proxy_off' || action === 'system_proxy_off') {
+      await s.proxy.disableSystemProxy();
+      return { ok: true, message: `已关闭${getSystemProxyLabel()}`, capture: this.buildNetworkCaptureState(s) };
     }
     return { ok: false, message: `未知代理操作：${action}` };
   }
 
-  async run(options: RunOptions): Promise<SessionSummary> {
-    const targetPath = resolveEffectiveTargetPath(options.target, options.worktreePath);
-
-    // Stop an existing active session on the exact same worktree targetPath + device (allow parallel worktrees!)
-    const existing = Array.from(this.sessions.values()).find(
-      (s) =>
-        s.targetPath === targetPath &&
-        (s.device?.id || '') === (options.device?.id || '') &&
-        (s.status === 'running' || s.status === 'starting' || s.status === 'reloading'),
-    );
-    if (existing) {
-      await this.stop(existing.id);
+  private async disableOtherSystemProxies(exceptSessionId: string): Promise<void> {
+    for (const other of this.sessions.values()) {
+      if (other.id !== exceptSessionId && other.proxy?.systemProxyEnabled) {
+        await other.proxy.disableSystemProxy().catch(() => {});
+      }
     }
-
-    const id = `sess-${this.sessionSeq++}`;
-    let sessionRef!: ManagedSession;
-    const vmInspector = new VmServiceInspector(this.rsaKeyStore, (msg, level) => {
-      if (sessionRef) this.appendLog(sessionRef, msg, level || 'system');
-    });
-
-    sessionRef = {
-      id,
-      target: options.target,
-      targetPath,
-      status: 'starting',
-      device: options.device,
-      configName: options.configName,
-      extraArgs: options.extraArgs,
-      startedAt: Date.now(),
-      flutterRpcId: 1,
-      flutterPendingRpcs: new Map(),
-      stdoutRemainder: '',
-      stderrRemainder: '',
-      logs: [],
-      logSeq: 0,
-      logResetSeq: 0,
-      errorCount: 0,
-      vmInspector,
-      stoppingForceCount: 0,
-    };
-
-    this.sessions.set(id, sessionRef);
-
-    // Keep at most 20 historical sessions
-    if (this.sessions.size > 20) {
-      const stopped = Array.from(this.sessions.values())
-        .filter((s) => s.status === 'stopped' || s.status === 'error')
-        .sort((a, b) => a.startedAt - b.startedAt);
-      if (stopped[0]) this.sessions.delete(stopped[0].id);
-    }
-
-    switch (options.target.kind) {
-      case 'flutter':
-        this.startFlutterSession(sessionRef);
-        break;
-      case 'web':
-        void this.startWebSession(sessionRef);
-        break;
-      case 'android':
-        void this.startAndroidSession(sessionRef);
-        break;
-      case 'ios':
-        void this.startIosSession(sessionRef);
-        break;
-    }
-
-    return this.toSummary(sessionRef);
   }
 
-  async rerun(sessionId: string): Promise<SessionSummary> {
+  private isLiveStatus(status: SessionStatus): boolean {
+    return (
+      status === 'running' ||
+      status === 'starting' ||
+      status === 'reloading' ||
+      status === 'stopping'
+    );
+  }
+
+  private isStoppingOrStopped(s: ManagedSession): boolean {
+    return s.status === 'stopping' || s.status === 'stopped';
+  }
+
+  private getDeviceSlotKey(kind: ProjectKind, device?: DeviceInfo): string {
+    if (kind === 'web') return '';
+    return device?.id ? normalizeForCompare(device.id) : 'default';
+  }
+
+  private buildSlotKey(targetPath: string, kind: ProjectKind, device?: DeviceInfo): string {
+    const base = `${normalizeForCompare(targetPath)}::${kind}`;
+    const devKey = this.getDeviceSlotKey(kind, device);
+    return devKey ? `${base}::${devKey}` : base;
+  }
+
+  private isSameSlot(
+    s: ManagedSession,
+    targetPath: string,
+    kind: ProjectKind,
+    device?: DeviceInfo,
+  ): boolean {
+    if (!pathsEqual(s.targetPath, targetPath) || s.target.kind !== kind) return false;
+    if (kind === 'web') return true;
+    return this.getDeviceSlotKey(kind, s.device) === this.getDeviceSlotKey(kind, device);
+  }
+
+  private async acquirePlatformBuildLock(s: ManagedSession, platform: string): Promise<() => void> {
+    const queueKey = `${normalizeForCompare(s.targetPath)}::${platform}`;
+    const prev = this.platformBuildQueues.get(queueKey);
+
+    let released = false;
+    let resolveOwn!: () => void;
+    const own = new Promise<void>((resolve) => {
+      resolveOwn = resolve;
+    });
+    let safetyTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = undefined;
+      }
+      if (s.buildLockRelease === release) {
+        s.buildLockRelease = undefined;
+      }
+      resolveOwn();
+    };
+
+    const tail = (prev ?? Promise.resolve()).catch(() => undefined).then(() => own);
+    this.platformBuildQueues.set(queueKey, tail);
+    void tail.finally(() => {
+      if (this.platformBuildQueues.get(queueKey) === tail) {
+        this.platformBuildQueues.delete(queueKey);
+      }
+    });
+
+    s.buildLockRelease = release;
+
+    if (prev) {
+      this.appendLog(s, `同平台 (${platform}) 正在构建中，等待编译队列释放...`, 'system');
+      await Promise.race([prev.catch(() => undefined), own]);
+    }
+
+    if (released || s.status === 'stopping' || s.status === 'stopped') {
+      release();
+      return release;
+    }
+
+    safetyTimer = setTimeout(release, 180_000);
+    return release;
+  }
+
+  private async disposeSession(prev: ManagedSession): Promise<void> {
+    if (this.isLiveStatus(prev.status)) {
+      await this.stop(prev.id);
+    } else {
+      prev.buildLockRelease?.();
+      prev.vmInspector.disconnect();
+      prev.nodeHook?.stop();
+      prev.cdpInspector?.disconnect();
+      if (prev.proxy) {
+        await prev.proxy.stop().catch(() => {});
+      }
+    }
+    this.sessions.delete(prev.id);
+  }
+
+  private async runWithSlotLock<T>(slotKey: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.slotLocks.get(slotKey) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    this.slotLocks.set(slotKey, next);
+    try {
+      return await next;
+    } finally {
+      if (this.slotLocks.get(slotKey) === next) {
+        this.slotLocks.delete(slotKey);
+      }
+    }
+  }
+
+  async run(options: RunOptions): Promise<SessionSummary> {
+    const targetPath = resolveEffectiveTargetPath(options.target, options.worktreePath);
+    const slotKey = this.buildSlotKey(targetPath, options.target.kind, options.device);
+
+    // Optional single-device switch mode: stop & remove other device sessions on the same worktree + kind
+    if (options.replaceOtherDevices && options.target.kind !== 'web') {
+      const otherDeviceSessions = Array.from(this.sessions.values()).filter(
+        (s) =>
+          pathsEqual(s.targetPath, targetPath) &&
+          s.target.kind === options.target.kind &&
+          !this.isSameSlot(s, targetPath, options.target.kind, options.device),
+      );
+      for (const other of otherDeviceSessions) {
+        await this.disposeSession(other);
+      }
+    }
+
+    return this.runWithSlotLock(slotKey, async () => {
+      // Replace any existing session(s) on the exact same worktree targetPath + kind + device slot
+      // while keeping other devices and parallel worktrees running untouched.
+      const sameSlotSessions = Array.from(this.sessions.values()).filter((s) =>
+        this.isSameSlot(s, targetPath, options.target.kind, options.device),
+      );
+      for (const prev of sameSlotSessions) {
+        await this.disposeSession(prev);
+      }
+
+      const id = `sess-${this.sessionSeq++}`;
+      let sessionRef!: ManagedSession;
+      const vmInspector = new VmServiceInspector(this.rsaKeyStore, (msg, level) => {
+        if (sessionRef) this.appendLog(sessionRef, msg, level || 'system');
+      });
+
+      sessionRef = {
+        id,
+        target: options.target,
+        targetPath,
+        status: 'starting',
+        device: options.device,
+        configName: options.configName,
+        extraArgs: options.extraArgs,
+        startedAt: Date.now(),
+        flutterRpcId: 1,
+        flutterPendingRpcs: new Map(),
+        stdoutRemainder: '',
+        stderrRemainder: '',
+        logs: [],
+        logSeq: 0,
+        logResetSeq: 0,
+        errorCount: 0,
+        vmInspector,
+        stoppingForceCount: 0,
+      };
+
+      this.sessions.set(id, sessionRef);
+
+      // Keep at most 20 historical sessions
+      if (this.sessions.size > 20) {
+        const stopped = Array.from(this.sessions.values())
+          .filter((s) => s.status === 'stopped' || s.status === 'error')
+          .sort((a, b) => a.startedAt - b.startedAt);
+        if (stopped[0]) this.sessions.delete(stopped[0].id);
+      }
+
+      switch (options.target.kind) {
+        case 'flutter':
+          void this.startFlutterSession(sessionRef);
+          break;
+        case 'web':
+          void this.startWebSession(sessionRef);
+          break;
+        case 'android':
+          void this.startAndroidSession(sessionRef);
+          break;
+        case 'ios':
+          void this.startIosSession(sessionRef);
+          break;
+      }
+
+      return this.toSummary(sessionRef);
+    });
+  }
+
+  async rerun(
+    sessionId: string,
+    overrides?: { device?: DeviceInfo; configName?: string },
+  ): Promise<SessionSummary> {
     const old = this.sessions.get(sessionId);
     if (!old) throw new Error(`Session not found: ${sessionId}`);
-    await this.stop(sessionId);
+    const nextDevice = overrides?.device ?? old.device;
+    const nextConfigName =
+      overrides?.configName !== undefined ? overrides.configName || undefined : old.configName;
+    const switchedDevice =
+      old.target.kind !== 'web' &&
+      this.getDeviceSlotKey(old.target.kind, nextDevice) !==
+        this.getDeviceSlotKey(old.target.kind, old.device);
+    if (switchedDevice) {
+      await this.disposeSession(old);
+    }
     return this.run({
       target: old.target,
-      device: old.device,
-      configName: old.configName,
+      device: nextDevice,
+      configName: nextConfigName,
       extraArgs: old.extraArgs,
-      worktreePath: old.targetPath !== old.target.targetPath ? old.targetPath : undefined,
+      worktreePath: old.targetPath,
     });
+  }
+
+  dismissSession(sessionId: string): { ok: boolean; message: string } {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
+    if (this.isLiveStatus(s.status)) {
+      return { ok: false, message: 'Cannot dismiss an active session; stop it first.' };
+    }
+    s.vmInspector.disconnect();
+    s.nodeHook?.stop();
+    s.cdpInspector?.disconnect();
+    this.sessions.delete(sessionId);
+    return { ok: true, message: '已移除会话记录' };
   }
 
   async stop(sessionId: string): Promise<SessionSummary> {
     const s = this.sessions.get(sessionId);
     if (!s) throw new Error(`Session not found: ${sessionId}`);
 
+    s.buildLockRelease?.();
     s.vmInspector.disconnect();
     s.nodeHook?.stop();
     s.cdpInspector?.disconnect();
@@ -673,13 +864,13 @@ export class RunnerManager {
         const args = s.androidSerial
           ? ['-s', s.androidSerial, 'shell', 'am', 'force-stop', s.androidAppId]
           : ['shell', 'am', 'force-stop', s.androidAppId];
-        await execFileAsync(adb, args, { timeout: 3000, env: getEnhancedEnv() }).catch(() => {});
+        await execCommandAsync(adb, args, { timeout: 3000, env: getEnhancedEnv() }).catch(() => {});
       }
     }
-    if (s.target.kind === 'ios' && s.iosSimUdid && s.iosBundleId) {
+    if (s.target.kind === 'ios' && s.iosSimUdid && s.iosBundleId && IS_MAC) {
       const xcrun = findExecutable('xcrun');
       if (xcrun) {
-        await execFileAsync(
+        await execCommandAsync(
           xcrun,
           ['simctl', 'terminate', s.iosSimUdid, s.iosBundleId],
           { timeout: 3000, env: getEnhancedEnv() },
@@ -744,13 +935,13 @@ export class RunnerManager {
     }
   }
 
-  async hotRestart(sessionId: string): Promise<{ ok: boolean; message: string }> {
+  async hotRestart(sessionId: string): Promise<{ ok: boolean; message: string; session?: SessionSummary }> {
     const s = this.sessions.get(sessionId);
     if (!s) return { ok: false, message: `Session not found: ${sessionId}` };
 
     if (s.target.kind !== 'flutter') {
-      await this.rerun(sessionId);
-      return { ok: true, message: `Restarted ${s.target.kind} session.` };
+      const session = await this.rerun(sessionId);
+      return { ok: true, message: `Restarted ${s.target.kind} session.`, session };
     }
 
     if (!s.appId || !s.child?.stdin?.writable) {
@@ -776,6 +967,101 @@ export class RunnerManager {
       this.appendLog(s, msg, 'error');
       return { ok: false, message: msg };
     }
+  }
+
+  async hotReloadTarget(
+    targetPath: string,
+    kind: ProjectKind = 'flutter',
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    results: Array<{ sessionId: string; deviceName: string; ok: boolean; message: string }>;
+  }> {
+    const targets = Array.from(this.sessions.values()).filter(
+      (s) =>
+        pathsEqual(s.targetPath, targetPath) &&
+        s.target.kind === kind &&
+        (s.status === 'running' || s.status === 'reloading'),
+    );
+    if (targets.length === 0) {
+      return { ok: false, message: '当前工作树没有运行中的 Flutter 设备会话。', results: [] };
+    }
+    const results = await Promise.all(
+      targets.map(async (s) => {
+        const res = await this.hotReload(s.id);
+        return {
+          sessionId: s.id,
+          deviceName: s.device?.name || s.device?.id || 'Default',
+          ok: res.ok,
+          message: res.message,
+        };
+      }),
+    );
+    const okCount = results.filter((r) => r.ok).length;
+    const detail = results.map((r) => `${r.deviceName} ${r.ok ? '✓' : '✗'}`).join(' · ');
+    return {
+      ok: okCount === results.length,
+      message: `全部热重载完成 (${okCount}/${results.length})：${detail}`,
+      results,
+    };
+  }
+
+  async hotRestartTarget(
+    targetPath: string,
+    kind: ProjectKind = 'flutter',
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    results: Array<{ sessionId: string; deviceName: string; ok: boolean; message: string }>;
+  }> {
+    const targets = Array.from(this.sessions.values()).filter(
+      (s) =>
+        pathsEqual(s.targetPath, targetPath) &&
+        s.target.kind === kind &&
+        (s.status === 'running' || s.status === 'reloading'),
+    );
+    if (targets.length === 0) {
+      return { ok: false, message: '当前工作树没有运行中的设备会话。', results: [] };
+    }
+    const results = await Promise.all(
+      targets.map(async (s) => {
+        const res = await this.hotRestart(s.id);
+        return {
+          sessionId: s.id,
+          deviceName: s.device?.name || s.device?.id || 'Default',
+          ok: res.ok,
+          message: res.message,
+        };
+      }),
+    );
+    const okCount = results.filter((r) => r.ok).length;
+    const detail = results.map((r) => `${r.deviceName} ${r.ok ? '✓' : '✗'}`).join(' · ');
+    return {
+      ok: okCount === results.length,
+      message: `全部热重启完成 (${okCount}/${results.length})：${detail}`,
+      results,
+    };
+  }
+
+  async stopSessionsForTarget(
+    targetPath: string,
+    kind?: ProjectKind,
+  ): Promise<{ ok: boolean; stoppedCount: number; message: string }> {
+    const targets = Array.from(this.sessions.values()).filter(
+      (s) =>
+        pathsEqual(s.targetPath, targetPath) &&
+        (!kind || s.target.kind === kind) &&
+        this.isLiveStatus(s.status),
+    );
+    if (targets.length === 0) {
+      return { ok: true, stoppedCount: 0, message: '当前没有运行中的设备会话。' };
+    }
+    await Promise.allSettled(targets.map((s) => this.stop(s.id)));
+    return {
+      ok: true,
+      stoppedCount: targets.length,
+      message: `已停止当前工作树的全部 ${targets.length} 个设备会话`,
+    };
   }
 
   async runMaintenanceTask(params: {
@@ -804,7 +1090,7 @@ export class RunnerManager {
         .replace(/^ws:\/\//, 'http://')
         .replace(/^wss:\/\//, 'https://')
         .replace(/\/ws$/, '/');
-      await execFileAsync('open', [httpUri], { timeout: 5000, env: getEnhancedEnv() }).catch(() => {});
+      await openExternalUrl(httpUri).catch(() => {});
       return { ok: true, message: `Opened VM Service / DevTools URL: ${httpUri}` };
     }
 
@@ -815,19 +1101,22 @@ export class RunnerManager {
     const cwd = resolveEffectiveTargetPath(target, worktreePath);
 
     if (task === 'open_in_finder') {
-      await execFileAsync('open', [cwd], { timeout: 5000, env: getEnhancedEnv() });
-      return { ok: true, message: `Opened ${cwd} in Finder.` };
+      await openDirectory(cwd);
+      return { ok: true, message: `已在 ${getFileManagerLabel()} 中打开 ${cwd}` };
     }
     if (task === 'open_xcode') {
-      const wsName = target.iosWorkspace ? target.iosWorkspace.split('/').pop() : undefined;
-      const projName = target.iosProject ? target.iosProject.split('/').pop() : undefined;
+      if (!IS_MAC) {
+        return { ok: false, message: 'Xcode 仅支持在 macOS 上打开。' };
+      }
+      const wsName = target.iosWorkspace ? basename(target.iosWorkspace) : undefined;
+      const projName = target.iosProject ? basename(target.iosProject) : undefined;
       const file =
         (wsName && existsSync(join(cwd, wsName)) ? join(cwd, wsName) : undefined) ||
         (projName && existsSync(join(cwd, projName)) ? join(cwd, projName) : undefined) ||
         target.iosWorkspace ||
         target.iosProject ||
         cwd;
-      await execFileAsync('open', [file], { timeout: 5000, env: getEnhancedEnv() });
+      await execCommandAsync('open', [file], { timeout: 5000, env: getEnhancedEnv() });
       return { ok: true, message: `Opened ${file} in Xcode.` };
     }
 
@@ -860,7 +1149,7 @@ export class RunnerManager {
       cmd = findExecutable(pm) || pm;
       args = ['run', 'lint'];
     } else if (task === 'gradle_clean') {
-      cmd = existsSync(join(cwd, 'gradlew')) ? './gradlew' : findExecutable('gradle') || 'gradle';
+      cmd = resolveGradleCommand(cwd);
       args = ['clean'];
     } else if (task === 'android_clear_data') {
       if (!target.androidAppId) return { ok: false, message: 'Cannot determine Android applicationId.' };
@@ -869,9 +1158,15 @@ export class RunnerManager {
         ? ['-s', deviceId, 'shell', 'pm', 'clear', target.androidAppId]
         : ['shell', 'pm', 'clear', target.androidAppId];
     } else if (task === 'pod_install') {
+      if (!IS_MAC) {
+        return { ok: false, message: 'CocoaPods (pod install) 仅支持在 macOS 上运行。' };
+      }
       cmd = findExecutable('pod') || 'pod';
       args = ['install'];
     } else if (task === 'xcode_clean') {
+      if (!IS_MAC) {
+        return { ok: false, message: 'xcodebuild 仅支持在 macOS 上运行。' };
+      }
       cmd = findExecutable('xcodebuild') || 'xcodebuild';
       args = ['clean'];
       if (target.iosWorkspace) args.push('-workspace', target.iosWorkspace);
@@ -926,10 +1221,10 @@ export class RunnerManager {
 
     return new Promise((resolve) => {
       const chunks: string[] = [];
-      const child = spawn(cmd, args, {
+      const child = spawnCommand(cmd, args, {
         cwd,
         env: getEnhancedEnv(),
-        detached: true,
+        managedGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       if (taskEntry) {
@@ -984,7 +1279,36 @@ export class RunnerManager {
 
   // -------------------- Flutter Runner --------------------
 
-  private startFlutterSession(s: ManagedSession): void {
+  private async startFlutterSession(s: ManagedSession): Promise<void> {
+    // Auto-boot shutdown iOS Simulator when selected for Flutter run (mirrors native iOS runner)
+    if (
+      IS_MAC &&
+      s.device?.platform === 'ios' &&
+      s.device.isEmulator &&
+      s.device.state === 'shutdown'
+    ) {
+      const udid = s.device.udid || s.device.id;
+      this.appendLog(s, `Booting iOS Simulator "${s.device.name}" (${udid})...`, 'system');
+      const bootRes = await bootIosSimulator(udid);
+      if (s.status === 'stopping' || s.status === 'stopped') return;
+      if (!bootRes.ok) {
+        s.status = 'error';
+        s.lastError = bootRes.message;
+        s.stoppedAt = Date.now();
+        this.appendLog(s, bootRes.message, 'error');
+        return;
+      }
+    }
+
+    // Serialize build phase only for same targetPath + same device platform (e.g., 2 Android devices),
+    // while allowing cross-platform (Android + iOS + Web) launches to proceed concurrently.
+    const buildPlatform = s.device?.platform || 'flutter';
+    const releaseBuildLock = await this.acquirePlatformBuildLock(s, buildPlatform);
+    if (s.status === 'stopping' || s.status === 'stopped') {
+      releaseBuildLock();
+      return;
+    }
+
     const { command, prefixArgs } = resolveFlutterCommand(s.targetPath);
     const args: string[] = [...prefixArgs, 'run', '--machine'];
 
@@ -1006,10 +1330,10 @@ export class RunnerManager {
 
     this.appendLog(s, `$ ${command} ${args.join(' ')}`, 'command');
 
-    const child = spawn(command, args, {
+    const child = spawnCommand(command, args, {
       cwd: s.targetPath,
       env: getEnhancedEnv(),
-      detached: true,
+      managedGroup: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     s.child = child;
@@ -1036,6 +1360,7 @@ export class RunnerManager {
     });
 
     child.on('error', (err) => {
+      releaseBuildLock();
       s.status = 'error';
       s.lastError = err.message;
       s.stoppedAt = Date.now();
@@ -1043,6 +1368,7 @@ export class RunnerManager {
     });
 
     child.on('exit', (code, signal) => {
+      releaseBuildLock();
       s.vmInspector.disconnect();
       for (const p of s.flutterPendingRpcs.values()) {
         p.reject(new Error('Flutter process exited'));
@@ -1121,14 +1447,22 @@ export class RunnerManager {
       if (wsUri) {
         s.vmServiceUri = wsUri;
         if (s.status === 'starting') s.status = 'running';
+        s.buildLockRelease?.();
         this.appendLog(s, `Dart VM Service ready: ${wsUri}`, 'system');
         void s.vmInspector.connect(wsUri).catch((err) => {
           this.appendLog(s, `VM Service auto-attach failed: ${(err as Error).message}`, 'warn');
         });
       }
+    } else if (event === 'app.webLaunchUrl') {
+      const url = typeof params.url === 'string' ? params.url : '';
+      if (url) {
+        s.devServerUrl = url;
+        this.appendLog(s, `Flutter Web preview URL: ${url}`, 'system');
+      }
     } else if (event === 'app.started') {
       if (typeof params.appId === 'string' && !s.appId) s.appId = params.appId;
       s.status = 'running';
+      s.buildLockRelease?.();
       this.appendLog(s, 'Flutter app is running. Hot Reload / Hot Restart enabled.', 'system');
     } else if (event === 'app.log') {
       const logText = stripAnsi(String(params.log || '')).trimEnd();
@@ -1208,7 +1542,12 @@ export class RunnerManager {
       const { ingestUrl, token, hookPath } = await hook.start();
       s.nodeHook = hook;
       const existingNodeOpts = process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : '';
-      hookEnv.NODE_OPTIONS = `${existingNodeOpts}--require ${hookPath}`;
+      // Normalize backslashes to forward slashes & quote so NODE_OPTIONS works when Windows temp path contains spaces
+      const safeHookPath = IS_WINDOWS ? hookPath.replace(/\\/g, '/') : hookPath;
+      const quotedHookArg = /[\s"]/.test(safeHookPath)
+        ? `--require="${safeHookPath.replace(/"/g, '\\"')}"`
+        : `--require=${safeHookPath}`;
+      hookEnv.NODE_OPTIONS = `${existingNodeOpts}${quotedHookArg}`;
       hookEnv.FLUNNER_NET_INGEST_URL = ingestUrl;
       hookEnv.FLUNNER_NET_TOKEN = token;
       this.appendLog(s, 'Node HTTP/Fetch network capture hook enabled.', 'system');
@@ -1219,10 +1558,10 @@ export class RunnerManager {
     const args = ['run', scriptName, ...(s.extraArgs || [])];
     this.appendLog(s, `$ ${pm} ${args.join(' ')}`, 'command');
 
-    const child = spawn(cmd, args, {
+    const child = spawnCommand(cmd, args, {
       cwd: s.targetPath,
       env: getEnhancedEnv(hookEnv),
-      detached: true,
+      managedGroup: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     s.child = child;
@@ -1286,36 +1625,46 @@ export class RunnerManager {
     s.androidSerial = serial;
     s.androidAppId = s.target.androidAppId;
 
-    const gradlew = join(s.targetPath, 'gradlew');
-    const cmd = existsSync(gradlew) ? './gradlew' : findExecutable('gradle') || 'gradle';
+    const cmd = resolveGradleCommand(s.targetPath);
     const task = `:${mod}:installDebug`;
+
+    const releaseBuildLock = await this.acquirePlatformBuildLock(s, 'android');
+    if (this.isStoppingOrStopped(s)) {
+      releaseBuildLock();
+      return;
+    }
 
     this.appendLog(s, `$ ${cmd} ${task}${serial ? ` (ANDROID_SERIAL=${serial})` : ''}`, 'command');
 
     const env = getEnhancedEnv(serial ? { ANDROID_SERIAL: serial } : undefined);
-    const buildExitCode = await new Promise<number | null>((resolve) => {
-      const child = spawn(cmd, [task, ...(s.extraArgs || [])], {
-        cwd: s.targetPath,
-        env,
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+    let buildExitCode: number | null = null;
+    try {
+      buildExitCode = await new Promise<number | null>((resolve) => {
+        const child = spawnCommand(cmd, [task, ...(s.extraArgs || [])], {
+          cwd: s.targetPath,
+          env,
+          managedGroup: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        s.child = child;
+        const pipe = (b: Buffer, isErr: boolean) => {
+          for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            const { level, isHttp } = classifyLogLine(line, isErr);
+            this.appendLog(s, line, level, isHttp);
+          }
+        };
+        child.stdout?.on('data', (b) => pipe(b, false));
+        child.stderr?.on('data', (b) => pipe(b, true));
+        child.on('error', (err) => {
+          this.appendLog(s, `Gradle spawn failed: ${err.message}`, 'error');
+          resolve(1);
+        });
+        child.on('close', (code) => resolve(code));
       });
-      s.child = child;
-      const pipe = (b: Buffer, isErr: boolean) => {
-        for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          const { level, isHttp } = classifyLogLine(line, isErr);
-          this.appendLog(s, line, level, isHttp);
-        }
-      };
-      child.stdout?.on('data', (b) => pipe(b, false));
-      child.stderr?.on('data', (b) => pipe(b, true));
-      child.on('error', (err) => {
-        this.appendLog(s, `Gradle spawn failed: ${err.message}`, 'error');
-        resolve(1);
-      });
-      child.on('close', (code) => resolve(code));
-    });
+    } finally {
+      releaseBuildLock();
+    }
 
     if (s.status === 'stopping' || s.status === 'stopped') return;
     if (buildExitCode !== 0) {
@@ -1341,7 +1690,7 @@ export class RunnerManager {
     const adbPrefix = serial ? ['-s', serial] : [];
     // Launch app via monkey launcher intent
     try {
-      await execFileAsync(
+      await execCommandAsync(
         adb,
         [...adbPrefix, 'shell', 'monkey', '-p', s.androidAppId, '-c', 'android.intent.category.LAUNCHER', '1'],
         { timeout: 6000, env: getEnhancedEnv() },
@@ -1356,7 +1705,7 @@ export class RunnerManager {
     for (let attempt = 0; attempt < 4; attempt++) {
       await new Promise((r) => setTimeout(r, 500));
       try {
-        const { stdout } = await execFileAsync(adb, [...adbPrefix, 'shell', 'pidof', '-s', s.androidAppId], {
+        const { stdout } = await execCommandAsync(adb, [...adbPrefix, 'shell', 'pidof', '-s', s.androidAppId], {
           timeout: 3000,
           env: getEnhancedEnv(),
         });
@@ -1378,9 +1727,9 @@ export class RunnerManager {
       'system',
     );
 
-    const logcat = spawn(adb, logcatArgs, {
+    const logcat = spawnCommand(adb, logcatArgs, {
       env: getEnhancedEnv(),
-      detached: true,
+      managedGroup: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     s.auxChild = logcat;
@@ -1415,6 +1764,14 @@ export class RunnerManager {
   // -------------------- iOS Native Runner --------------------
 
   private async startIosSession(s: ManagedSession): Promise<void> {
+    if (!IS_MAC) {
+      s.status = 'error';
+      s.lastError = 'iOS 原生编译与运行仅支持 macOS（需要 Xcode 命令行工具）。';
+      s.stoppedAt = Date.now();
+      this.appendLog(s, s.lastError, 'error');
+      return;
+    }
+
     const xcodebuild = findExecutable('xcodebuild');
     const xcrun = findExecutable('xcrun');
     if (!xcodebuild || !xcrun) {
@@ -1473,6 +1830,12 @@ export class RunnerManager {
     }
 
     // 3. Build with xcodebuild
+    const releaseBuildLock = await this.acquirePlatformBuildLock(s, 'ios');
+    if (this.isStoppingOrStopped(s)) {
+      releaseBuildLock();
+      return;
+    }
+
     const derivedKey = createHash('sha1')
       .update(`${s.target.id}::${s.targetPath}`)
       .digest('hex')
@@ -1497,29 +1860,34 @@ export class RunnerManager {
 
     this.appendLog(s, `$ xcodebuild ${args.join(' ')}`, 'command');
 
-    const exitCode = await new Promise<number | null>((resolve) => {
-      const child = spawn(xcodebuild, args, {
-        cwd: s.targetPath,
-        env: getEnhancedEnv(),
-        detached: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+    let exitCode: number | null = null;
+    try {
+      exitCode = await new Promise<number | null>((resolve) => {
+        const child = spawnCommand(xcodebuild, args, {
+          cwd: s.targetPath,
+          env: getEnhancedEnv(),
+          managedGroup: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        s.child = child;
+        const pipe = (b: Buffer, isErr: boolean) => {
+          for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            const { level } = classifyLogLine(line, isErr);
+            this.appendLog(s, line, level);
+          }
+        };
+        child.stdout?.on('data', (b) => pipe(b, false));
+        child.stderr?.on('data', (b) => pipe(b, true));
+        child.on('error', (err) => {
+          this.appendLog(s, `xcodebuild spawn error: ${err.message}`, 'error');
+          resolve(1);
+        });
+        child.on('close', (code) => resolve(code));
       });
-      s.child = child;
-      const pipe = (b: Buffer, isErr: boolean) => {
-        for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          const { level } = classifyLogLine(line, isErr);
-          this.appendLog(s, line, level);
-        }
-      };
-      child.stdout?.on('data', (b) => pipe(b, false));
-      child.stderr?.on('data', (b) => pipe(b, true));
-      child.on('error', (err) => {
-        this.appendLog(s, `xcodebuild spawn error: ${err.message}`, 'error');
-        resolve(1);
-      });
-      child.on('close', (code) => resolve(code));
-    });
+    } finally {
+      releaseBuildLock();
+    }
 
     if (s.status === 'stopping' || s.status === 'stopped') return;
     if (exitCode !== 0) {
@@ -1554,7 +1922,7 @@ export class RunnerManager {
 
     let bundleId = '';
     try {
-      const { stdout } = await execFileAsync(
+      const { stdout } = await execCommandAsync(
         'plutil',
         ['-extract', 'CFBundleIdentifier', 'raw', join(appBundlePath, 'Info.plist')],
         { timeout: 4000, env: getEnhancedEnv() },
@@ -1573,11 +1941,11 @@ export class RunnerManager {
     if (dev.isEmulator) {
       try {
         this.appendLog(s, `Installing ${appBundlePath} onto simulator ${udid}...`, 'system');
-        await execFileAsync(xcrun, ['simctl', 'install', udid, appBundlePath], {
+        await execCommandAsync(xcrun, ['simctl', 'install', udid, appBundlePath], {
           timeout: 30000,
           env: getEnhancedEnv(),
         });
-        await execFileAsync('open', ['-a', 'Simulator'], { timeout: 4000, env: getEnhancedEnv() }).catch(() => {});
+        await execCommandAsync('open', ['-a', 'Simulator'], { timeout: 4000, env: getEnhancedEnv() }).catch(() => {});
       } catch (err) {
         s.status = 'error';
         s.lastError = `simctl install failed: ${(err as Error).message}`;
@@ -1588,9 +1956,9 @@ export class RunnerManager {
 
       s.status = 'running';
       this.appendLog(s, `Launching ${bundleId} with console stream...`, 'system');
-      const runner = spawn(xcrun, ['simctl', 'launch', '--console-pty', udid, bundleId], {
+      const runner = spawnCommand(xcrun, ['simctl', 'launch', '--console-pty', udid, bundleId], {
         env: getEnhancedEnv(),
-        detached: true,
+        managedGroup: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       s.child = runner;
@@ -1618,16 +1986,16 @@ export class RunnerManager {
       // Physical iOS device via devicectl
       try {
         this.appendLog(s, `Installing ${appBundlePath} onto device ${udid}...`, 'system');
-        await execFileAsync(xcrun, ['devicectl', 'device', 'install', 'app', '--device', udid, appBundlePath], {
+        await execCommandAsync(xcrun, ['devicectl', 'device', 'install', 'app', '--device', udid, appBundlePath], {
           timeout: 45000,
           env: getEnhancedEnv(),
         });
         s.status = 'running';
         this.appendLog(s, `Launching ${bundleId} on physical device...`, 'system');
-        const runner = spawn(
+        const runner = spawnCommand(
           xcrun,
           ['devicectl', 'device', 'process', 'launch', '--console', '--device', udid, bundleId],
-          { env: getEnhancedEnv(), detached: true, stdio: ['ignore', 'pipe', 'pipe'] },
+          { env: getEnhancedEnv(), managedGroup: true, stdio: ['ignore', 'pipe', 'pipe'] },
         );
         s.child = runner;
         runner.stdout?.on('data', (b: Buffer) => {
@@ -1713,6 +2081,7 @@ export class RunnerManager {
       status: s.status,
       deviceId: s.device?.id,
       deviceName: s.device?.name,
+      devicePlatform: s.device?.platform,
       configName: s.configName,
       startedAt: s.startedAt,
       stoppedAt: s.stoppedAt,

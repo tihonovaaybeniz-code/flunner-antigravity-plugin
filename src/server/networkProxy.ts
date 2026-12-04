@@ -6,7 +6,13 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
-import { execFileAsync, findExecutable, getEnhancedEnv } from './env.js';
+import {
+  execCommandAsync,
+  findExecutable,
+  getEnhancedEnv,
+  IS_MAC,
+  IS_WINDOWS,
+} from './env.js';
 import type { ExternalNetworkEvent } from './vmService.js';
 
 const MAX_CAPTURE_BYTES = 128 * 1024;
@@ -120,7 +126,7 @@ export class ProxyCaManager {
         ].join('\n'),
         'utf-8',
       );
-      await execFileAsync(
+      await execCommandAsync(
         openssl,
         [
           'req',
@@ -137,7 +143,7 @@ export class ProxyCaManager {
           '-config',
           extPath,
         ],
-        { timeout: 10_000, env: getEnhancedEnv() },
+        { timeout: 10_000, env: getEnhancedEnv({ MSYS_NO_PATHCONV: '1' }) },
       );
       try {
         rmSync(extPath, { force: true });
@@ -207,7 +213,7 @@ export class ProxyCaManager {
         'utf-8',
       );
 
-      await execFileAsync(
+      await execCommandAsync(
         openssl,
         [
           'req',
@@ -221,10 +227,10 @@ export class ProxyCaManager {
           '-subj',
           `/CN=${hostname}`,
         ],
-        { timeout: 10_000, env: getEnhancedEnv() },
+        { timeout: 10_000, env: getEnhancedEnv({ MSYS_NO_PATHCONV: '1' }) },
       );
 
-      await execFileAsync(
+      await execCommandAsync(
         openssl,
         [
           'x509',
@@ -243,7 +249,7 @@ export class ProxyCaManager {
           '-extfile',
           extPath,
         ],
-        { timeout: 10_000, env: getEnhancedEnv() },
+        { timeout: 10_000, env: getEnhancedEnv({ MSYS_NO_PATHCONV: '1' }) },
       );
 
       return {
@@ -260,11 +266,47 @@ export class ProxyCaManager {
   }
 }
 
+const WIN_INTERNET_SETTINGS_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+
+interface WindowsProxySnapshot {
+  proxyEnable?: string;
+  proxyServer?: string;
+}
+
+async function queryWindowsRegValue(valueName: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execCommandAsync(
+      'reg.exe',
+      ['query', WIN_INTERNET_SETTINGS_KEY, '/v', valueName],
+      { timeout: 4000, env: getEnhancedEnv() },
+    );
+    const re = new RegExp(`\\b${valueName}\\s+REG_\\w+\\s+(.+)$`, 'im');
+    const m = stdout.match(re);
+    return m?.[1]?.trim();
+  } catch {
+    return undefined;
+  }
+}
+
+async function notifyWindowsProxyChanged(): Promise<void> {
+  const pwsh = findExecutable('powershell') || findExecutable('pwsh') || 'powershell.exe';
+  const script =
+    "$sig='[DllImport(\"wininet.dll\",SetLastError=true)]public static extern bool InternetSetOption(IntPtr h,int opt,IntPtr buf,int len);';" +
+    "$t=Add-Type -MemberDefinition $sig -Name FlunnerWinInet -Namespace Win32 -PassThru;" +
+    "$null=$t::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0);" +
+    "$null=$t::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0);";
+  await execCommandAsync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', script], {
+    timeout: 4000,
+    env: getEnhancedEnv(),
+  }).catch(() => {});
+}
+
 export class LocalNetworkProxy {
   private server: http.Server | null = null;
   private reqSeq = 1;
   private configuredAndroidSerial: string | null | undefined = undefined; // undefined = not configured, null = default device
   private configuredMacServices: string[] = [];
+  private previousWindowsProxy: WindowsProxySnapshot | null = null;
 
   public active = false;
   public port = 0;
@@ -352,7 +394,7 @@ export class LocalNetworkProxy {
 
   async stop(): Promise<void> {
     await this.clearAndroidAdbProxy().catch(() => {});
-    await this.disableMacSystemProxy().catch(() => {});
+    await this.disableSystemProxy().catch(() => {});
 
     this.active = false;
     if (this.server) {
@@ -376,11 +418,11 @@ export class LocalNetworkProxy {
     }
     const prefix = serial ? ['-s', serial] : [];
     try {
-      await execFileAsync(adb, [...prefix, 'reverse', `tcp:${this.port}`, `tcp:${this.port}`], {
+      await execCommandAsync(adb, [...prefix, 'reverse', `tcp:${this.port}`, `tcp:${this.port}`], {
         timeout: 5000,
         env: getEnhancedEnv(),
       });
-      await execFileAsync(
+      await execCommandAsync(
         adb,
         [...prefix, 'shell', 'settings', 'put', 'global', 'http_proxy', `127.0.0.1:${this.port}`],
         { timeout: 5000, env: getEnhancedEnv() },
@@ -404,12 +446,12 @@ export class LocalNetworkProxy {
     const adb = findExecutable('adb');
     if (!adb) return;
     const prefix = serial ? ['-s', serial] : [];
-    await execFileAsync(adb, [...prefix, 'shell', 'settings', 'put', 'global', 'http_proxy', ':0'], {
+    await execCommandAsync(adb, [...prefix, 'shell', 'settings', 'put', 'global', 'http_proxy', ':0'], {
       timeout: 4000,
       env: getEnhancedEnv(),
     }).catch(() => {});
     if (port > 0) {
-      await execFileAsync(adb, [...prefix, 'reverse', '--remove', `tcp:${port}`], {
+      await execCommandAsync(adb, [...prefix, 'reverse', '--remove', `tcp:${port}`], {
         timeout: 4000,
         env: getEnhancedEnv(),
       }).catch(() => {});
@@ -418,6 +460,9 @@ export class LocalNetworkProxy {
   }
 
   async installIosSimulatorCa(udid: string): Promise<{ ok: boolean; message: string }> {
+    if (!IS_MAC) {
+      return { ok: false, message: 'iOS 模拟器证书安装仅支持 macOS' };
+    }
     const xcrun = findExecutable('xcrun');
     if (!xcrun) {
       return { ok: false, message: '未找到 xcrun 工具' };
@@ -428,7 +473,7 @@ export class LocalNetworkProxy {
     }
     this.caCertPath = ca.certPath;
     try {
-      await execFileAsync(xcrun, ['simctl', 'keychain', udid, 'add-root-cert', ca.certPath], {
+      await execCommandAsync(xcrun, ['simctl', 'keychain', udid, 'add-root-cert', ca.certPath], {
         timeout: 10_000,
         env: getEnhancedEnv(),
       });
@@ -440,16 +485,109 @@ export class LocalNetworkProxy {
     }
   }
 
+  async enableSystemProxy(): Promise<{ ok: boolean; message: string }> {
+    if (IS_MAC) return this.enableMacSystemProxy();
+    if (IS_WINDOWS) return this.enableWindowsSystemProxy();
+    return {
+      ok: false,
+      message: `当前系统暂不支持自动配置系统代理，请手动设置代理为 127.0.0.1:${this.port}`,
+    };
+  }
+
+  async disableSystemProxy(): Promise<void> {
+    if (IS_MAC) {
+      await this.disableMacSystemProxy();
+      return;
+    }
+    if (IS_WINDOWS) {
+      await this.disableWindowsSystemProxy();
+    }
+  }
+
+  async enableWindowsSystemProxy(): Promise<{ ok: boolean; message: string }> {
+    if (!this.active || !this.port) {
+      return { ok: false, message: '请先启动本地抓包代理' };
+    }
+    try {
+      if (!this.previousWindowsProxy) {
+        const [proxyEnable, proxyServer] = await Promise.all([
+          queryWindowsRegValue('ProxyEnable'),
+          queryWindowsRegValue('ProxyServer'),
+        ]);
+        this.previousWindowsProxy = { proxyEnable, proxyServer };
+      }
+
+      const proxyAddr = `127.0.0.1:${this.port}`;
+      await execCommandAsync(
+        'reg.exe',
+        ['add', WIN_INTERNET_SETTINGS_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', proxyAddr, '/f'],
+        { timeout: 4000, env: getEnhancedEnv() },
+      );
+      await execCommandAsync(
+        'reg.exe',
+        ['add', WIN_INTERNET_SETTINGS_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f'],
+        { timeout: 4000, env: getEnhancedEnv() },
+      );
+      await notifyWindowsProxyChanged();
+
+      this.systemProxyEnabled = true;
+      this.onStatusLog?.(
+        `Enabled Windows system proxy -> ${proxyAddr} (auto-restores on stop)`,
+        'system',
+      );
+      return {
+        ok: true,
+        message: `已开启 Windows 系统代理（${proxyAddr}），停止代理或会话时自动还原`,
+      };
+    } catch (err) {
+      return { ok: false, message: `开启 Windows 系统代理失败：${(err as Error).message}` };
+    }
+  }
+
+  async disableWindowsSystemProxy(): Promise<void> {
+    if (!this.previousWindowsProxy && !this.systemProxyEnabled) return;
+    const snapshot = this.previousWindowsProxy;
+    this.previousWindowsProxy = null;
+    this.systemProxyEnabled = false;
+
+    const prevEnabled =
+      snapshot?.proxyEnable && snapshot.proxyEnable !== '0x0' && snapshot.proxyEnable !== '0'
+        ? '1'
+        : '0';
+    await execCommandAsync(
+      'reg.exe',
+      ['add', WIN_INTERNET_SETTINGS_KEY, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', prevEnabled, '/f'],
+      { timeout: 4000, env: getEnhancedEnv() },
+    ).catch(() => {});
+
+    if (snapshot?.proxyServer !== undefined) {
+      await execCommandAsync(
+        'reg.exe',
+        ['add', WIN_INTERNET_SETTINGS_KEY, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', snapshot.proxyServer, '/f'],
+        { timeout: 4000, env: getEnhancedEnv() },
+      ).catch(() => {});
+    } else {
+      await execCommandAsync(
+        'reg.exe',
+        ['delete', WIN_INTERNET_SETTINGS_KEY, '/v', 'ProxyServer', '/f'],
+        { timeout: 4000, env: getEnhancedEnv() },
+      ).catch(() => {});
+    }
+
+    await notifyWindowsProxyChanged();
+    this.onStatusLog?.('Restored Windows system proxy settings.', 'system');
+  }
+
   async enableMacSystemProxy(): Promise<{ ok: boolean; message: string }> {
     if (!this.active || !this.port) {
       return { ok: false, message: '请先启动本地抓包代理' };
     }
     const networksetup = findExecutable('networksetup') || '/usr/sbin/networksetup';
     if (!existsSync(networksetup)) {
-      return { ok: false, message: '仅支持在 macOS 上自动配置系统代理' };
+      return { ok: false, message: '仅支持在 macOS 上通过 networksetup 配置系统代理' };
     }
     try {
-      const { stdout } = await execFileAsync(networksetup, ['-listallnetworkservices'], {
+      const { stdout } = await execCommandAsync(networksetup, ['-listallnetworkservices'], {
         timeout: 4000,
         env: getEnhancedEnv(),
       });
@@ -464,19 +602,19 @@ export class LocalNetworkProxy {
       }
 
       for (const svc of targets) {
-        await execFileAsync(networksetup, ['-setwebproxy', svc, '127.0.0.1', String(this.port)], {
+        await execCommandAsync(networksetup, ['-setwebproxy', svc, '127.0.0.1', String(this.port)], {
           timeout: 4000,
           env: getEnhancedEnv(),
         });
-        await execFileAsync(networksetup, ['-setsecurewebproxy', svc, '127.0.0.1', String(this.port)], {
+        await execCommandAsync(networksetup, ['-setsecurewebproxy', svc, '127.0.0.1', String(this.port)], {
           timeout: 4000,
           env: getEnhancedEnv(),
         });
-        await execFileAsync(networksetup, ['-setwebproxystate', svc, 'on'], {
+        await execCommandAsync(networksetup, ['-setwebproxystate', svc, 'on'], {
           timeout: 4000,
           env: getEnhancedEnv(),
         });
-        await execFileAsync(networksetup, ['-setsecurewebproxystate', svc, 'on'], {
+        await execCommandAsync(networksetup, ['-setsecurewebproxystate', svc, 'on'], {
           timeout: 4000,
           env: getEnhancedEnv(),
         });
@@ -505,11 +643,11 @@ export class LocalNetworkProxy {
     if (!existsSync(networksetup)) return;
 
     for (const svc of services) {
-      await execFileAsync(networksetup, ['-setwebproxystate', svc, 'off'], {
+      await execCommandAsync(networksetup, ['-setwebproxystate', svc, 'off'], {
         timeout: 4000,
         env: getEnhancedEnv(),
       }).catch(() => {});
-      await execFileAsync(networksetup, ['-setsecurewebproxystate', svc, 'off'], {
+      await execCommandAsync(networksetup, ['-setsecurewebproxystate', svc, 'off'], {
         timeout: 4000,
         env: getEnhancedEnv(),
       }).catch(() => {});

@@ -132,6 +132,7 @@ export interface RunnableTarget {
   kind: ProjectKind;
   branch?: string;
   fvmVersion?: string;
+  flutterPlatforms?: Array<'android' | 'ios' | 'web' | 'macos' | 'windows' | 'linux'>;
   packageManager?: PackageManager;
   webScripts?: WebScript[];
   androidModules?: string[];
@@ -263,6 +264,7 @@ export interface SessionSummary {
   status: SessionStatus;
   deviceId?: string;
   deviceName?: string;
+  devicePlatform?: DeviceInfo['platform'];
   configName?: string;
   startedAt: number;
   stoppedAt?: number;
@@ -304,6 +306,7 @@ export interface SavedPrefs {
 }
 
 export interface WorkbenchBootstrap {
+  hostPlatform?: string;
   projects: ProjectEntry[];
   devices: DeviceInfo[];
   sessions: SessionSummary[];

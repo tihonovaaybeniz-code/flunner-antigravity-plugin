@@ -19,10 +19,12 @@ Use the `flunner_workbench` MCP tools to open the interactive workbench UI and c
 | Open Workbench UI | `open_workbench` |
 | Projects & Devices | `list_projects`, `list_devices`, `list_sessions` |
 | Run & Lifecycle | `run_project`, `hot_reload`, `hot_restart`, `rerun_session`, `stop_session` |
-| Logs & Network Debug | `get_logs`, `list_network_requests`, `get_network_request`, `attach_vm_service`, `detach_vm_service` |
+| Logs & Network Debug | `get_logs`, `list_network_requests`, `get_network_request`, `attach_vm_service`, `detach_vm_service`, `configure_network_capture` |
 | Package & Release | `inspect_package_profile`, `start_package_build`, `list_package_jobs`, `stop_package_build` |
 | Git & Worktrees | `list_worktrees`, `prune_worktrees`, `get_git_overview`, `get_git_history` |
 | Maintenance & Simulators | `run_maintenance_task` |
+
+> **Platform note**: Runs on macOS, Windows, and Linux. iOS / Xcode / iOS Simulator actions require macOS; Windows supports Flutter (Android/Web/Windows Desktop), Web, Android (`gradlew.bat` + `adb`), CDP browser capture, Windows system proxy, and Git worktrees.
 
 ## Workflows
 

@@ -19,6 +19,7 @@ import {
 } from './icons';
 
 export interface WorktreePopoverProps {
+  hostPlatform?: string;
   worktrees: WorktreeInfo[];
   activeWorktree?: WorktreeInfo;
   gitOverview?: GitRepoOverview | null;
@@ -37,7 +38,10 @@ export interface WorktreePopoverProps {
 }
 
 function shortenPath(full: string): string {
-  const withTilde = full.replace(/^\/Users\/[^/]+/, '~');
+  const withTilde = full
+    .replace(/^\/Users\/[^/]+/, '~')
+    .replace(/^\/home\/[^/]+/, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+/i, '~');
   if (withTilde.length <= 44) return withTilde;
   return `...${withTilde.slice(-41)}`;
 }
@@ -52,6 +56,7 @@ function slugPreview(name: string): string {
 }
 
 export function WorktreePopover({
+  hostPlatform = 'darwin',
   worktrees,
   activeWorktree,
   gitOverview,
@@ -68,6 +73,8 @@ export function WorktreePopover({
   onPrune,
   onOpenGitTab,
 }: WorktreePopoverProps) {
+  const fileManagerLabel =
+    hostPlatform === 'darwin' ? 'Finder' : hostPlatform === 'win32' ? '资源管理器' : '文件管理器';
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [creatingBaseRef, setCreatingBaseRef] = useState<string | null>(null);
@@ -240,7 +247,7 @@ export function WorktreePopover({
 
   const renderWorktreeRow = (wt: WorktreeInfo) => {
     const isSelected = activeWorktree?.path === wt.path;
-    const runningSess = sessions.find(
+    const runningSessions = sessions.filter(
       (s) =>
         s.targetPath === wt.projectPath &&
         (s.status === 'running' || s.status === 'starting' || s.status === 'reloading'),
@@ -284,7 +291,11 @@ export function WorktreePopover({
               {wt.isMain ? '主工作树' : wt.folderName}
             </span>
             <div className="wt-item-tags">
-              {runningSess && <span className="wt-mini-tag running">运行中</span>}
+              {runningSessions.length > 0 && (
+                <span className="wt-mini-tag running">
+                  {runningSessions.length > 1 ? `${runningSessions.length} 设备运行` : '运行中'}
+                </span>
+              )}
               {runningPkg && <span className="wt-mini-tag dirty">打包中</span>}
               {runningMaint && <span className="wt-mini-tag dirty">任务中</span>}
               {typeof wt.dirtyCount === 'number' && wt.dirtyCount > 0 && (
@@ -311,7 +322,7 @@ export function WorktreePopover({
             <button
               type="button"
               className="wt-inline-ico"
-              title="在 Finder 中打开目录"
+              title={`在 ${fileManagerLabel} 中打开目录`}
               onClick={(e) => {
                 e.stopPropagation();
                 onOpenInFinder(wt);

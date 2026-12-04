@@ -10,10 +10,11 @@ import {
   RESOURCE_MIME_TYPE,
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
-import type { ProjectKind, WorkbenchBootstrap } from '../shared/types.js';
+import type { DeviceInfo, ProjectKind, WorkbenchBootstrap } from '../shared/types.js';
 import {
   bootIosSimulator,
   discoverDevices,
+  discoverDevicesDetailed,
   launchAndroidEmulator,
   shutdownIosSimulator,
 } from './devices.js';
@@ -80,7 +81,7 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: 'flunner-workbench',
-    version: '0.2.0',
+    version: '0.3.0',
   });
 
   // 1. Register single-file HTML MCP App resource
@@ -145,6 +146,7 @@ async function main(): Promise<void> {
     }
 
     return {
+      hostPlatform: process.platform,
       projects,
       devices,
       sessions,
@@ -253,14 +255,21 @@ async function main(): Promise<void> {
         'List connected Flutter devices, Android ADB devices/AVDs, iOS Simulators/physical devices, and Local Web target.',
       inputSchema: {
         refresh: z.boolean().optional().describe('Bypass short device cache and force re-probe.'),
+        fast: z
+          .boolean()
+          .optional()
+          .describe('Use fast native device probes (adb/simctl/devicectl) without blocking on slow flutter devices scan when desktop/web cache exists.'),
       },
     },
     async (args) => {
-      const devices = await discoverDevices(Boolean(args?.refresh));
+      const { devices, fullProbe } = await discoverDevicesDetailed({
+        forceRefresh: Boolean(args?.refresh),
+        fast: Boolean(args?.fast),
+      });
       const lines = devices.map(
         (d) => `- [${d.platform}/${d.state}] ${d.name} (${d.id})${d.sdk ? ` · ${d.sdk}` : ''}`,
       );
-      return asTextResult(lines.join('\n') || 'No devices found.', { devices });
+      return asTextResult(lines.join('\n') || 'No devices found.', { devices, fullProbe });
     },
   );
 
@@ -286,7 +295,7 @@ async function main(): Promise<void> {
     {
       title: 'Run Project',
       description:
-        'Start a Flutter, Web, Android native, or iOS native target. Provide targetId or projectPath/projectName.',
+        'Start a Flutter, Web, Android native, or iOS native target. Provide targetId or projectPath/projectName. Supports running the same project simultaneously on multiple devices (e.g., iOS + Android + Web).',
       inputSchema: {
         targetId: z.string().optional().describe('Exact target ID from list_projects.'),
         projectPath: z.string().optional().describe('Project or target folder path.'),
@@ -299,6 +308,10 @@ async function main(): Promise<void> {
           .describe('Launch config name (Flutter), npm script (Web), Gradle module (Android), or Xcode scheme (iOS).'),
         worktreePath: z.string().optional().describe('Optional Git worktree root path override.'),
         extraArgs: z.array(z.string()).optional().describe('Additional CLI arguments.'),
+        replaceOtherDevices: z
+          .boolean()
+          .optional()
+          .describe('If true, stop other active device sessions on the same project worktree before starting.'),
       },
     },
     async (args) => {
@@ -314,8 +327,12 @@ async function main(): Promise<void> {
         return asTextResult('Target project not found. Call list_projects to inspect available targets.', undefined, true);
       }
 
-      const devices = await discoverDevices(false);
+      let devices = await discoverDevices(false);
       let device = args.deviceId ? devices.find((d) => d.id === args.deviceId) : undefined;
+      if (args.deviceId && !device) {
+        devices = await discoverDevices({ forceRefresh: true, fast: true });
+        device = devices.find((d) => d.id === args.deviceId);
+      }
       if (!device && target.kind === 'web') {
         device = devices.find((d) => d.id === 'web:local');
       } else if (!device && target.kind !== 'web') {
@@ -334,21 +351,22 @@ async function main(): Promise<void> {
       if (device) {
         stateStore.update({ selectedDevicesByKind: { [target.kind]: device.id } });
       }
-      if (args.configName) {
+      if (args.configName !== undefined) {
         stateStore.update({ selectedConfigsByTarget: { [target.id]: args.configName } });
       }
 
       const session = await runner.run({
         target,
         device,
-        configName: args.configName,
+        configName: args.configName || undefined,
         worktreePath: args.worktreePath,
         extraArgs: args.extraArgs,
+        replaceOtherDevices: args.replaceOtherDevices,
       });
 
       return asTextResult(
         `Started session ${session.id} for ${session.label} [${session.kind}] on ${session.deviceName || 'default'}.`,
-        { session },
+        { session, sessions: runner.listSessions() },
       );
     },
   );
@@ -357,15 +375,35 @@ async function main(): Promise<void> {
     'rerun_session',
     {
       title: 'Full Rerun Session',
-      description: 'Stop and cold-start a session with the same target, device, and configuration.',
+      description:
+        'Stop and cold-start a session with the same target (optionally overriding deviceId or configName).',
       inputSchema: {
         sessionId: z.string().describe('Session ID to rerun.'),
+        deviceId: z.string().optional().describe('Optional device/simulator ID override.'),
+        configName: z.string().optional().describe('Optional launch config / script / scheme override.'),
       },
     },
     async (args) => {
       try {
-        const session = await runner.rerun(args.sessionId);
-        return asTextResult(`Reran as session ${session.id} (${session.label}).`, { session });
+        let deviceOverride: DeviceInfo | undefined;
+        if (args.deviceId) {
+          const devices = await discoverDevices(false);
+          deviceOverride = devices.find((d) => d.id === args.deviceId);
+        }
+        const session = await runner.rerun(args.sessionId, {
+          device: deviceOverride,
+          configName: args.configName,
+        });
+        if (deviceOverride) {
+          stateStore.update({ selectedDevicesByKind: { [session.kind]: deviceOverride.id } });
+        }
+        if (args.configName !== undefined) {
+          stateStore.update({ selectedConfigsByTarget: { [session.targetId]: args.configName } });
+        }
+        return asTextResult(`Reran as session ${session.id} (${session.label}).`, {
+          session,
+          sessions: runner.listSessions(),
+        });
       } catch (err) {
         return asTextResult((err as Error).message, undefined, true);
       }
@@ -384,7 +422,10 @@ async function main(): Promise<void> {
     async (args) => {
       try {
         const session = await runner.stop(args.sessionId);
-        return asTextResult(`Stopped session ${session.id}.`, { session });
+        return asTextResult(`Stopped session ${session.id}.`, {
+          session,
+          sessions: runner.listSessions(),
+        });
       } catch (err) {
         return asTextResult((err as Error).message, undefined, true);
       }
@@ -395,12 +436,25 @@ async function main(): Promise<void> {
     'hot_reload',
     {
       title: 'Hot Reload (Flutter)',
-      description: 'Trigger Flutter Hot Reload on a running Flutter session.',
+      description:
+        'Trigger Flutter Hot Reload on a running Flutter session (or all active Flutter device sessions on the same worktree).',
       inputSchema: {
         sessionId: z.string().describe('Flutter session ID.'),
+        allDevicesForTarget: z
+          .boolean()
+          .optional()
+          .describe('If true, hot reload all active Flutter devices sharing the same project worktree.'),
       },
     },
     async (args) => {
+      if (args.allDevicesForTarget) {
+        const summary = runner.getSessionSummary(args.sessionId);
+        if (!summary) {
+          return asTextResult(`Session not found: ${args.sessionId}`, { ok: false }, true);
+        }
+        const res = await runner.hotReloadTarget(summary.targetPath, summary.kind);
+        return asTextResult(res.message, res, !res.ok);
+      }
       const res = await runner.hotReload(args.sessionId);
       return asTextResult(res.message, res, !res.ok);
     },
@@ -410,14 +464,31 @@ async function main(): Promise<void> {
     'hot_restart',
     {
       title: 'Hot Restart',
-      description: 'Trigger Flutter Hot Restart (or full restart for Web/Android/iOS sessions).',
+      description:
+        'Trigger Flutter Hot Restart (or full restart for Web/Android/iOS sessions), optionally across all active devices on the same worktree.',
       inputSchema: {
         sessionId: z.string().describe('Session ID.'),
+        allDevicesForTarget: z
+          .boolean()
+          .optional()
+          .describe('If true, hot restart all active device sessions sharing the same project worktree.'),
       },
     },
     async (args) => {
+      if (args.allDevicesForTarget) {
+        const summary = runner.getSessionSummary(args.sessionId);
+        if (!summary) {
+          return asTextResult(`Session not found: ${args.sessionId}`, { ok: false }, true);
+        }
+        const res = await runner.hotRestartTarget(summary.targetPath, summary.kind);
+        return asTextResult(res.message, { ...res, sessions: runner.listSessions() }, !res.ok);
+      }
       const res = await runner.hotRestart(args.sessionId);
-      return asTextResult(res.message, res, !res.ok);
+      return asTextResult(
+        res.message,
+        res.session ? { ...res, sessions: runner.listSessions() } : res,
+        !res.ok,
+      );
     },
   );
 
@@ -539,7 +610,7 @@ async function main(): Promise<void> {
     {
       title: 'Configure Multi-Platform Network Capture',
       description:
-        'Start/stop multi-platform network capture channels for any session: Web Browser CDP (launch or attach), Local HTTP/HTTPS MITM Proxy, Android ADB proxy, iOS Simulator CA cert, or macOS system proxy.',
+        'Start/stop multi-platform network capture channels for any session: Web Browser CDP (launch or attach), Local HTTP/HTTPS MITM Proxy, Android ADB proxy, iOS Simulator CA cert, or macOS/Windows system proxy.',
       inputSchema: {
         sessionId: z.string().describe('Target runtime session ID.'),
         action: z.enum([
@@ -553,6 +624,8 @@ async function main(): Promise<void> {
           'ios_sim_ca',
           'mac_proxy_on',
           'mac_proxy_off',
+          'system_proxy_on',
+          'system_proxy_off',
           'reveal_ca',
         ]),
         url: z.string().optional().describe('Optional URL for launch_cdp or endpoint/port for attach_cdp.'),
@@ -561,6 +634,7 @@ async function main(): Promise<void> {
         configureAndroidAdb: z.boolean().optional(),
         installIosSimCa: z.boolean().optional(),
         enableMacSystemProxy: z.boolean().optional(),
+        enableSystemProxy: z.boolean().optional(),
       },
     },
     async (args) => {
@@ -582,6 +656,7 @@ async function main(): Promise<void> {
             configureAndroidAdb: args.configureAndroidAdb,
             installIosSimCa: args.installIosSimCa,
             enableMacSystemProxy: args.enableMacSystemProxy,
+            enableSystemProxy: args.enableSystemProxy,
           });
           break;
         case 'stop_proxy':
@@ -1089,7 +1164,7 @@ async function main(): Promise<void> {
       if (args.deviceKind && args.deviceId) {
         patch.selectedDevicesByKind = { [args.deviceKind]: args.deviceId };
       }
-      if (args.configTargetId && args.configName) {
+      if (args.configTargetId && args.configName !== undefined) {
         patch.selectedConfigsByTarget = { [args.configTargetId]: args.configName };
       }
       if (args.worktreeTargetId && args.worktreePath !== undefined) {
@@ -1111,7 +1186,7 @@ async function main(): Promise<void> {
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const resolved = resolve(args.folderPath.replace(/^~/, homedir()));
+      const resolved = resolve(args.folderPath.replace(/^~(?=$|[\\/])/, homedir()));
       if (!existsSync(resolved)) {
         return asTextResult(`Directory does not exist: ${resolved}`, { ok: false }, true);
       }
@@ -1150,7 +1225,7 @@ async function main(): Promise<void> {
       if (args.action === 'boot_ios') res = await bootIosSimulator(args.deviceId);
       else if (args.action === 'shutdown_ios') res = await shutdownIosSimulator(args.deviceId);
       else res = await launchAndroidEmulator(args.deviceId);
-      const devices = await discoverDevices(true);
+      const devices = await discoverDevices({ forceRefresh: true, fast: true });
       return asTextResult(res.message, { ...res, devices }, !res.ok);
     },
   );
@@ -1273,6 +1348,49 @@ async function main(): Promise<void> {
         packageJobs: packager.listJobs(),
         maintenanceTasks: runner.listActiveMaintenanceTasks(),
       });
+    },
+  );
+
+  server.registerTool(
+    'app_batch_session_action',
+    {
+      title: 'App Batch Session Action For Target',
+      description: 'Hot reload, hot restart, or stop all active device sessions on a project worktree.',
+      inputSchema: {
+        action: z.enum(['hot_reload_all', 'hot_restart_all', 'stop_all_for_target']),
+        targetPath: z.string(),
+        kind: z.enum(['flutter', 'web', 'android', 'ios']).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const kind = (args.kind as ProjectKind | undefined) || 'flutter';
+      if (args.action === 'hot_reload_all') {
+        const res = await runner.hotReloadTarget(args.targetPath, kind);
+        return asTextResult(res.message, { ...res, sessions: runner.listSessions() }, !res.ok);
+      }
+      if (args.action === 'hot_restart_all') {
+        const res = await runner.hotRestartTarget(args.targetPath, kind);
+        return asTextResult(res.message, { ...res, sessions: runner.listSessions() }, !res.ok);
+      }
+      const res = await runner.stopSessionsForTarget(args.targetPath, args.kind as ProjectKind | undefined);
+      return asTextResult(res.message, { ...res, sessions: runner.listSessions() }, !res.ok);
+    },
+  );
+
+  server.registerTool(
+    'app_dismiss_session',
+    {
+      title: 'App Dismiss Stopped Session',
+      description: 'Remove a stopped or errored session entry from the session list.',
+      inputSchema: {
+        sessionId: z.string(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const res = runner.dismissSession(args.sessionId);
+      return asTextResult(res.message, { ...res, sessions: runner.listSessions() }, !res.ok);
     },
   );
 
@@ -1564,6 +1682,8 @@ async function main(): Promise<void> {
           'ios_sim_ca',
           'mac_proxy_on',
           'mac_proxy_off',
+          'system_proxy_on',
+          'system_proxy_off',
           'reveal_ca',
         ]),
         url: z.string().optional(),
@@ -1572,6 +1692,7 @@ async function main(): Promise<void> {
         configureAndroidAdb: z.boolean().optional(),
         installIosSimCa: z.boolean().optional(),
         enableMacSystemProxy: z.boolean().optional(),
+        enableSystemProxy: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -1594,6 +1715,7 @@ async function main(): Promise<void> {
             configureAndroidAdb: args.configureAndroidAdb,
             installIosSimCa: args.installIosSimCa,
             enableMacSystemProxy: args.enableMacSystemProxy,
+            enableSystemProxy: args.enableSystemProxy,
           });
           break;
         case 'stop_proxy':

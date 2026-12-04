@@ -32,6 +32,7 @@ import type { PendingContextItem } from './errorContext';
 type GitSubView = 'history' | 'branches' | 'changes';
 
 export interface GitPanelProps {
+  hostPlatform?: string;
   selectedTarget?: RunnableTarget;
   selectedWorktreePath: string;
   activeWorktree?: WorktreeInfo;
@@ -64,7 +65,10 @@ export interface GitPanelProps {
 }
 
 function shortenPath(full: string): string {
-  return full.replace(/^\/Users\/[^/]+/, '~');
+  return full
+    .replace(/^\/Users\/[^/]+/, '~')
+    .replace(/^\/home\/[^/]+/, '~')
+    .replace(/^[A-Za-z]:\\Users\\[^\\]+/i, '~');
 }
 
 function formatFullDate(iso: string): string {
@@ -148,6 +152,7 @@ const CHANGE_BADGE: Record<GitWorkingChange['statusLabel'], { code: string; cls:
 };
 
 export function GitPanel({
+  hostPlatform = 'darwin',
   selectedTarget,
   selectedWorktreePath,
   activeWorktree,
@@ -173,6 +178,8 @@ export function GitPanel({
   onAddToConversation,
   onSendToAi,
 }: GitPanelProps) {
+  const fileManagerLabel =
+    hostPlatform === 'darwin' ? 'Finder' : hostPlatform === 'win32' ? '资源管理器' : '文件管理器';
   const [subView, setSubView] = useState<GitSubView>('history');
 
   // History state
@@ -1066,7 +1073,7 @@ export function GitPanel({
                           type="button"
                           className="btn btn-sm"
                           onClick={() => onOpenWorktreeInFinder(wt)}
-                          title="在 Finder 中打开"
+                          title={`在 ${fileManagerLabel} 中打开`}
                         >
                           <IconFolder size={11} />
                         </button>
