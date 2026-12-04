@@ -69,6 +69,7 @@ import { NetworkGuide } from './NetworkGuide';
 import { PackagePanel } from './PackagePanel';
 import { WorktreePopover } from './WorktreePopover';
 import { BranchPopover } from './BranchPopover';
+import { DevicePopover } from './DevicePopover';
 import { GitPanel } from './GitPanel';
 import { ActiveTasksModal, type ActiveTaskItem } from './ActiveTasksModal';
 
@@ -131,6 +132,37 @@ const KIND_LABELS: Record<ProjectKind, string> = {
   ios: 'iOS',
 };
 
+const DEVICE_PLATFORM_LABELS: Record<DeviceInfo['platform'], string> = {
+  android: 'Android',
+  ios: 'iOS',
+  web: 'Web',
+  macos: 'macOS',
+  desktop: 'Desktop',
+  other: 'Device',
+};
+
+function isDeviceCompatibleWithTarget(
+  d: DeviceInfo,
+  target: RunnableTarget,
+  activeDeviceIds?: Set<string>,
+): boolean {
+  if (!d.supportedKinds.includes(target.kind)) return false;
+  if (activeDeviceIds?.has(d.id)) return true;
+  if (target.kind === 'flutter' && target.flutterPlatforms?.length) {
+    if (d.platform === 'android') return target.flutterPlatforms.includes('android');
+    if (d.platform === 'ios') return target.flutterPlatforms.includes('ios');
+    if (d.platform === 'web') return target.flutterPlatforms.includes('web');
+    if (d.platform === 'macos') return target.flutterPlatforms.includes('macos');
+    if (d.platform === 'desktop') {
+      return (
+        target.flutterPlatforms.includes('windows') ||
+        target.flutterPlatforms.includes('linux')
+      );
+    }
+  }
+  return true;
+}
+
 const LEVEL_TAGS: Record<LogLevel, string> = {
   info: '[Info]',
   warn: '[Warn]',
@@ -145,6 +177,32 @@ const DECRYPT_LABELS: Record<DecryptionSource, string> = {
   console: '控制台日志融合',
   'local-rsa': '本地 RSA 私钥解密',
 };
+
+function isSessionLive(status?: SessionSummary['status']): boolean {
+  return status === 'running' || status === 'starting' || status === 'reloading' || status === 'stopping';
+}
+
+function normalizeUiPath(p: string, isWindows: boolean): string {
+  const trimmed = p.replace(/[\\/]+$/, '');
+  return isWindows ? trimmed.replace(/\//g, '\\').toLowerCase() : trimmed;
+}
+
+function pathsEqualUi(a?: string, b?: string, isWindows = false): boolean {
+  if (!a || !b) return false;
+  return normalizeUiPath(a, isWindows) === normalizeUiPath(b, isWindows);
+}
+
+function findPreferredSession(
+  list: SessionSummary[],
+  targetPath: string,
+  kind: ProjectKind | undefined,
+  isWindows: boolean,
+): SessionSummary | undefined {
+  const matches = list.filter(
+    (s) => pathsEqualUi(s.targetPath, targetPath, isWindows) && (!kind || s.kind === kind),
+  );
+  return matches.find((s) => isSessionLive(s.status)) || matches[0];
+}
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
@@ -280,6 +338,12 @@ export function AppView() {
   const lastPkgLogSeqRef = useRef(0);
   const selectedTargetIdRef = useRef('');
   const effectiveTargetPathRef = useRef('');
+  const pendingJumpRef = useRef<{
+    targetId: string;
+    worktreePath?: string;
+    deviceId?: string;
+    configName?: string;
+  } | null>(null);
 
   // Git overview state (scoped to active target + worktree)
   const [gitOverview, setGitOverview] = useState<GitRepoOverview | null>(null);
@@ -327,8 +391,19 @@ export function AppView() {
   const lastLogSeqRef = useRef(0);
   const lastNetSeqRef = useRef(0);
   const pollInFlightRef = useRef(false);
+  const sessionMutationEpochRef = useRef(0);
+  const pollTickRef = useRef<(() => Promise<void>) | null>(null);
   const activeSessionIdRef = useRef('');
   activeSessionIdRef.current = activeSessionId;
+
+  // Device real-time refresh state & refs
+  const [refreshingDevices, setRefreshingDevices] = useState(false);
+  const deviceRefreshSeqRef = useRef(0);
+  const visibleDeviceRefreshSeqRef = useRef(0);
+  const deviceRefreshInFlightRef = useRef(false);
+  const lastDeviceRefreshAtRef = useRef(0);
+  const lastFullDeviceRefreshAtRef = useRef(0);
+  const selectedTargetKindRef = useRef<ProjectKind | undefined>(undefined);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -342,6 +417,9 @@ export function AppView() {
     if (data.hostPlatform) setHostPlatform(data.hostPlatform);
     setProjects(data.projects || []);
     setDevices(data.devices || []);
+    const now = Date.now();
+    lastDeviceRefreshAtRef.current = now;
+    lastFullDeviceRefreshAtRef.current = now;
     setSessions(data.sessions || []);
     if (data.prefs) {
       setPrefs(data.prefs);
@@ -419,6 +497,86 @@ export function AppView() {
       }
     },
     [app, showToast],
+  );
+
+  const refreshDevices = useCallback(
+    async (opts?: { full?: boolean; silent?: boolean; showFeedback?: boolean }) => {
+      if (!app || !isConnected) return;
+      const silent = Boolean(opts?.silent);
+      const wantFull = Boolean(opts?.full);
+      // Avoid overlapping silent background probes with an already running device scan
+      if (silent && deviceRefreshInFlightRef.current) return;
+
+      const seq = ++deviceRefreshSeqRef.current;
+      deviceRefreshInFlightRef.current = true;
+      if (!silent) {
+        visibleDeviceRefreshSeqRef.current = seq;
+        setRefreshingDevices(true);
+      }
+
+      const fetchDeviceList = async (fast: boolean) => {
+        if (!silent) {
+          return callTool<{ devices?: DeviceInfo[]; fullProbe?: boolean }>('list_devices', {
+            refresh: true,
+            fast,
+          });
+        }
+        try {
+          const res = await app.callServerTool({
+            name: 'list_devices',
+            arguments: { refresh: true, fast },
+          });
+          if (res.isError) return null;
+          return (res.structuredContent as unknown as { devices?: DeviceInfo[]; fullProbe?: boolean }) ?? null;
+        } catch {
+          return null;
+        }
+      };
+
+      try {
+        const firstRes = await fetchDeviceList(!wantFull);
+        if (seq !== deviceRefreshSeqRef.current) return;
+        if (firstRes?.devices) {
+          setDevices(firstRes.devices);
+          const now = Date.now();
+          lastDeviceRefreshAtRef.current = now;
+          if (firstRes.fullProbe) {
+            lastFullDeviceRefreshAtRef.current = now;
+          }
+        }
+        if (opts?.showFeedback) {
+          showToast(`已刷新设备列表 (${firstRes?.devices?.length ?? 0})`);
+        }
+
+        // For Flutter targets on interactive refresh, follow up with a full Flutter probe
+        // when fast native probing finished first and full Flutter metadata is stale.
+        const shouldFollowUpFull =
+          !wantFull &&
+          !silent &&
+          !firstRes?.fullProbe &&
+          selectedTargetKindRef.current === 'flutter' &&
+          Date.now() - lastFullDeviceRefreshAtRef.current > 20000;
+
+        if (shouldFollowUpFull) {
+          const fullRes = await fetchDeviceList(false);
+          if (seq !== deviceRefreshSeqRef.current) return;
+          if (fullRes?.devices) {
+            setDevices(fullRes.devices);
+            const now = Date.now();
+            lastDeviceRefreshAtRef.current = now;
+            lastFullDeviceRefreshAtRef.current = now;
+          }
+        }
+      } finally {
+        if (seq === deviceRefreshSeqRef.current) {
+          deviceRefreshInFlightRef.current = false;
+        }
+        if (!silent && visibleDeviceRefreshSeqRef.current === seq) {
+          setRefreshingDevices(false);
+        }
+      }
+    },
+    [app, isConnected, callTool, showToast],
   );
 
   const persistSidebarWidth = useCallback(
@@ -602,6 +760,7 @@ export function AppView() {
 
   const effectiveTargetPath = activeWorktree?.projectPath || selectedTarget?.targetPath || '';
   selectedTargetIdRef.current = selectedTarget?.id || '';
+  selectedTargetKindRef.current = selectedTarget?.kind;
   effectiveTargetPathRef.current = effectiveTargetPath;
 
   const activePackageJob: PackageJobSummary | undefined = useMemo(() => {
@@ -612,17 +771,77 @@ export function AppView() {
     );
   }, [packageJobs, selectedTarget, effectiveTargetPath, selectedWorktreePath]);
 
-  // Strictly bind activeSession to the currently selected project target + active worktree
+  // Bind sessions to the currently selected project target + active worktree (supporting multiple devices in parallel)
   const targetSessions = useMemo(() => {
     if (!selectedTarget) return [];
-    return sessions.filter((s) => s.targetPath === effectiveTargetPath);
-  }, [sessions, selectedTarget, effectiveTargetPath]);
+    const list = sessions.filter(
+      (s) =>
+        pathsEqualUi(s.targetPath, effectiveTargetPath, isWindowsHost) &&
+        s.kind === selectedTarget.kind,
+    );
+    return list.sort((a, b) => {
+      const aLive = isSessionLive(a.status) ? 1 : 0;
+      const bLive = isSessionLive(b.status) ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      // Keep live device pills in stable launch order; non-live newest first
+      return aLive ? a.startedAt - b.startedAt : b.startedAt - a.startedAt;
+    });
+  }, [sessions, selectedTarget, effectiveTargetPath, isWindowsHost]);
+
+  const liveTargetSessions = useMemo(
+    () => targetSessions.filter((s) => isSessionLive(s.status)),
+    [targetSessions],
+  );
+
+  const targetSessionByDeviceId = useMemo(() => {
+    const map = new Map<string, SessionSummary>();
+    for (const s of targetSessions) {
+      const key = s.deviceId || '';
+      if (!key) continue;
+      const existing = map.get(key);
+      if (!existing || (!isSessionLive(existing.status) && isSessionLive(s.status))) {
+        map.set(key, s);
+      }
+    }
+    return map;
+  }, [targetSessions]);
+
   const activeSession: SessionSummary | undefined = useMemo(() => {
     if (!selectedTarget) return undefined;
-    return targetSessions.find((s) => s.id === activeSessionId) || targetSessions[0];
-  }, [selectedTarget, targetSessions, activeSessionId]);
+    if (selectedTarget.kind === 'web') {
+      const matched = targetSessions.find((s) => s.id === activeSessionId);
+      if (matched && (isSessionLive(matched.status) || liveTargetSessions.length === 0)) {
+        return matched;
+      }
+      return liveTargetSessions[0] || targetSessions[0];
+    }
+    if (selectedDeviceId) {
+      return targetSessionByDeviceId.get(selectedDeviceId);
+    }
+    const matched = targetSessions.find((s) => s.id === activeSessionId);
+    if (matched) return matched;
+    return liveTargetSessions[0] || targetSessions[0];
+  }, [selectedTarget, targetSessions, liveTargetSessions, targetSessionByDeviceId, selectedDeviceId, activeSessionId]);
 
-  // Keep activeSessionId strictly synced with active project + worktree
+  const barSessions = useMemo(
+    () =>
+      targetSessions.filter(
+        (s) => isSessionLive(s.status) || s.status === 'error' || s.id === activeSession?.id,
+      ),
+    [targetSessions, activeSession?.id],
+  );
+
+  const activeTargetDeviceIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of targetSessions) {
+      if (s.deviceId && (isSessionLive(s.status) || s.status === 'error' || s.id === activeSession?.id)) {
+        set.add(s.deviceId);
+      }
+    }
+    return set;
+  }, [targetSessions, activeSession?.id]);
+
+  // Keep activeSessionId strictly synced with active project + worktree + focused device
   useEffect(() => {
     const expectedId = activeSession?.id || '';
     if (expectedId !== activeSessionId) {
@@ -637,6 +856,9 @@ export function AppView() {
     setNetwork([]);
     setSelectedNetId('');
     setSelectedNetDetail(null);
+    if (activeSessionId) {
+      void pollTickRef.current?.();
+    }
   }, [activeSessionId, selectedTarget?.id, effectiveTargetPath]);
 
   useEffect(() => {
@@ -646,42 +868,86 @@ export function AppView() {
 
   const compatibleDevices = useMemo(() => {
     if (!selectedTarget) return devices;
-    return devices.filter((d) => d.supportedKinds.includes(selectedTarget.kind));
-  }, [devices, selectedTarget]);
+    const matched = devices.filter((d) =>
+      isDeviceCompatibleWithTarget(d, selectedTarget, activeTargetDeviceIds),
+    );
+    return matched.length > 0 ? matched : devices.filter((d) => d.supportedKinds.includes(selectedTarget.kind));
+  }, [devices, selectedTarget, activeTargetDeviceIds]);
+
+  const selectedDeviceObj = useMemo(
+    () => compatibleDevices.find((d) => d.id === selectedDeviceId) || devices.find((d) => d.id === selectedDeviceId),
+    [compatibleDevices, devices, selectedDeviceId],
+  );
 
   useEffect(() => {
     if (!selectedTarget) return;
-    const savedWt = prefs.selectedWorktreesByTarget?.[selectedTarget.id] || '';
-    const validSaved =
-      savedWt &&
-      (selectedTarget.worktrees || []).some(
-        (w) => (w.path === savedWt || w.projectPath === savedWt) && w.exists && !w.prunable && w.targetExists,
-      );
-    setSelectedWorktreePath(validSaved ? savedWt : '');
+    const pending =
+      pendingJumpRef.current && pendingJumpRef.current.targetId === selectedTarget.id
+        ? pendingJumpRef.current
+        : null;
+    if (pending) pendingJumpRef.current = null;
+
+    const savedWt =
+      pending?.worktreePath !== undefined
+        ? pending.worktreePath
+        : prefs.selectedWorktreesByTarget?.[selectedTarget.id] || '';
+    const matchedWtObj = savedWt
+      ? (selectedTarget.worktrees || []).find(
+          (w) => (w.path === savedWt || w.projectPath === savedWt) && w.exists && !w.prunable && w.targetExists,
+        )
+      : undefined;
+    const nextWtVal = matchedWtObj && !matchedWtObj.isDefaultForTarget ? matchedWtObj.path : '';
+    setSelectedWorktreePath(nextWtVal);
+
+    const defaultWt =
+      selectedTarget.worktrees?.find((w) => w.isDefaultForTarget) || selectedTarget.worktrees?.[0];
+    const nextEffPath = matchedWtObj?.projectPath || defaultWt?.projectPath || selectedTarget.targetPath;
+    const liveOnTarget = sessions.filter(
+      (s) =>
+        pathsEqualUi(s.targetPath, nextEffPath, isWindowsHost) &&
+        s.kind === selectedTarget.kind &&
+        isSessionLive(s.status),
+    );
 
     const savedDev = prefs.selectedDevicesByKind?.[selectedTarget.kind];
+    const preferredLiveDevId =
+      pending?.deviceId ||
+      (savedDev && liveOnTarget.find((s) => s.deviceId === savedDev)?.deviceId) ||
+      liveOnTarget[0]?.deviceId;
     const matchedDev =
+      (preferredLiveDevId && devices.find((d) => d.id === preferredLiveDevId)) ||
       (savedDev && compatibleDevices.find((d) => d.id === savedDev)) ||
       compatibleDevices.find((d) => d.state === 'connected' || d.state === 'booted') ||
       compatibleDevices[0];
-    setSelectedDeviceId(matchedDev?.id || '');
+    const nextDeviceId = preferredLiveDevId || matchedDev?.id || '';
+    setSelectedDeviceId(nextDeviceId);
 
+    const focusedLive = liveOnTarget.find((s) => s.deviceId === nextDeviceId) || liveOnTarget[0];
     const savedCfg = prefs.selectedConfigsByTarget?.[selectedTarget.id];
     if (selectedTarget.kind === 'web') {
       const def =
-        savedCfg ||
-        selectedTarget.webScripts?.find((s) => s.name === 'dev')?.name ||
-        selectedTarget.webScripts?.find((s) => s.name === 'serve')?.name ||
-        selectedTarget.webScripts?.[0]?.name ||
-        '';
+        pending?.configName ??
+        focusedLive?.configName ??
+        (savedCfg !== undefined
+          ? savedCfg
+          : selectedTarget.webScripts?.find((s) => s.name === 'dev')?.name ||
+            selectedTarget.webScripts?.find((s) => s.name === 'serve')?.name ||
+            selectedTarget.webScripts?.[0]?.name ||
+            '');
       setSelectedConfig(def);
     } else if (selectedTarget.kind === 'flutter') {
-      setSelectedConfig(savedCfg || selectedTarget.launchConfigs?.[0]?.name || '');
+      const def =
+        pending?.configName ??
+        (focusedLive ? focusedLive.configName || '' : undefined) ??
+        (savedCfg !== undefined ? savedCfg : selectedTarget.launchConfigs?.[0]?.name || '');
+      setSelectedConfig(def);
     } else if (selectedTarget.kind === 'android') {
-      setSelectedConfig(savedCfg || selectedTarget.androidModules?.[0] || 'app');
+      setSelectedConfig(
+        pending?.configName ?? focusedLive?.configName ?? savedCfg ?? selectedTarget.androidModules?.[0] ?? 'app',
+      );
     } else if (selectedTarget.kind === 'ios') {
       const known = iosSchemesByTarget[selectedTarget.id] || selectedTarget.iosSchemes;
-      setSelectedConfig(savedCfg || known?.[0] || '');
+      setSelectedConfig(pending?.configName ?? focusedLive?.configName ?? savedCfg ?? known?.[0] ?? '');
       if (!known && app && isConnected) {
         void callTool<{ targetId: string; schemes: string[] }>('app_load_ios_schemes', {
           targetId: selectedTarget.id,
@@ -696,12 +962,68 @@ export function AppView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTarget?.id]);
 
+  // Keep selectedDeviceId reconciled when devices connect or disconnect in real time
+  useEffect(() => {
+    if (!selectedTarget || selectedTarget.kind === 'web') return;
+    const stillValid =
+      Boolean(selectedDeviceId) &&
+      (compatibleDevices.some((d) => d.id === selectedDeviceId) ||
+        activeTargetDeviceIds.has(selectedDeviceId));
+    if (stillValid) return;
+
+    const savedDev = prefs.selectedDevicesByKind?.[selectedTarget.kind];
+    const matchedDev =
+      (savedDev && compatibleDevices.find((d) => d.id === savedDev)) ||
+      compatibleDevices.find((d) => d.state === 'connected' || d.state === 'booted') ||
+      compatibleDevices[0];
+    setSelectedDeviceId(matchedDev?.id || '');
+  }, [
+    selectedTarget?.id,
+    selectedTarget?.kind,
+    compatibleDevices,
+    activeTargetDeviceIds,
+    selectedDeviceId,
+    prefs.selectedDevicesByKind,
+  ]);
+
+  // Real-time lightweight device polling & window focus refresh
+  useEffect(() => {
+    if (!app || !isConnected || !bootstrapped) return;
+    const runQuietRefresh = (minIntervalMs: number) => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (Date.now() - lastDeviceRefreshAtRef.current < minIntervalMs) return;
+      void refreshDevices({ full: false, silent: true });
+    };
+
+    const onFocus = () => runQuietRefresh(2500);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') runQuietRefresh(2500);
+    };
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalMs = activeTab === 'tasks' ? 5000 : 10000;
+    const timer = setInterval(() => {
+      runQuietRefresh(intervalMs - 500);
+    }, intervalMs);
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      clearInterval(timer);
+    };
+  }, [app, isConnected, bootstrapped, activeTab, refreshDevices]);
+
   // Single-flight incremental polling
   useEffect(() => {
-    if (!app || !isConnected) return;
+    if (!app || !isConnected) {
+      pollTickRef.current = null;
+      return;
+    }
     const tick = async () => {
       if (pollInFlightRef.current) return;
       pollInFlightRef.current = true;
+      const epochAtStart = sessionMutationEpochRef.current;
       try {
         const sid = activeSessionIdRef.current;
         const tid = selectedTargetIdRef.current;
@@ -715,11 +1037,14 @@ export function AppView() {
           sincePkgLogSeq: lastPkgLogSeqRef.current,
         });
         if (!data) return;
+        // Drop stale poll responses if a start/rerun/stop mutation happened while this poll was in flight
+        if (epochAtStart !== sessionMutationEpochRef.current) return;
+
         setSessions(data.sessions || []);
         if (data.packageJobs) setPackageJobs(data.packageJobs);
         if (data.maintenanceTasks) setActiveMaintenanceTasks(data.maintenanceTasks);
 
-        if (sid && data.activeSession?.id === sid) {
+        if (sid && activeSessionIdRef.current === sid && data.activeSession?.id === sid) {
           if (data.logsReset) {
             setLogs(data.logs);
           } else if (data.logs.length > 0) {
@@ -760,10 +1085,14 @@ export function AppView() {
       }
     };
 
+    pollTickRef.current = tick;
     const interval = setInterval(() => {
       void tick();
     }, 550);
-    return () => clearInterval(interval);
+    return () => {
+      pollTickRef.current = null;
+      clearInterval(interval);
+    };
   }, [app, isConnected, callTool]);
 
   useEffect(() => {
@@ -785,9 +1114,10 @@ export function AppView() {
     const wtObj = target.worktrees?.find(
       (w) => (w.path === savedWt || w.projectPath === savedWt) && w.exists && !w.prunable && w.targetExists,
     );
-    const nextPath = wtObj?.projectPath || target.targetPath;
+    const defaultWt = target.worktrees?.find((w) => w.isDefaultForTarget) || target.worktrees?.[0];
+    const nextPath = wtObj?.projectPath || defaultWt?.projectPath || target.targetPath;
     setSelectedWorktreePath(wtObj && !wtObj.isDefaultForTarget ? wtObj.path : '');
-    const matchedSession = sessions.find((s) => s.targetPath === nextPath);
+    const matchedSession = findPreferredSession(sessions, nextPath, target.kind, isWindowsHost);
     setActiveSessionId(matchedSession ? matchedSession.id : '');
     void callTool('app_save_prefs', { selectedTargetId: target.id });
   };
@@ -803,7 +1133,19 @@ export function AppView() {
         [selectedTarget.id]: nextVal,
       },
     }));
-    const matchedSession = sessions.find((s) => s.targetPath === wt.projectPath);
+    const wtSessions = sessions.filter(
+      (s) =>
+        pathsEqualUi(s.targetPath, wt.projectPath, isWindowsHost) &&
+        s.kind === selectedTarget.kind,
+    );
+    const sameDevLive =
+      selectedDeviceId &&
+      wtSessions.find((s) => s.deviceId === selectedDeviceId && isSessionLive(s.status));
+    const matchedSession =
+      sameDevLive || wtSessions.find((s) => isSessionLive(s.status)) || wtSessions[0];
+    if (matchedSession && selectedTarget.kind !== 'web' && matchedSession.deviceId) {
+      setSelectedDeviceId(matchedSession.deviceId);
+    }
     setActiveSessionId(matchedSession ? matchedSession.id : '');
     void callTool('app_save_prefs', {
       worktreeTargetId: selectedTarget.id,
@@ -1126,20 +1468,83 @@ export function AppView() {
     }
   };
 
-  const handleRun = async () => {
+  const applyStartedSession = useCallback(
+    (session: SessionSummary, serverSessions?: SessionSummary[]) => {
+      sessionMutationEpochRef.current += 1;
+      activeSessionIdRef.current = session.id;
+      lastLogSeqRef.current = 0;
+      lastNetSeqRef.current = 0;
+      setSessions((prev) => {
+        if (serverSessions && serverSessions.length > 0) {
+          return serverSessions;
+        }
+        const filtered = prev.filter(
+          (s) =>
+            s.id !== session.id &&
+            !(
+              pathsEqualUi(s.targetPath, session.targetPath, isWindowsHost) &&
+              s.kind === session.kind &&
+              (session.kind === 'web' || (s.deviceId || '') === (session.deviceId || ''))
+            ),
+        );
+        return [session, ...filtered];
+      });
+      if (session.kind !== 'web' && session.deviceId) {
+        setSelectedDeviceId(session.deviceId);
+      }
+      setActiveSessionId(session.id);
+      setLogs([]);
+      setNetwork([]);
+      setSelectedNetId('');
+      setSelectedNetDetail(null);
+    },
+    [isWindowsHost],
+  );
+
+  const handleFocusSession = useCallback(
+    (s: SessionSummary) => {
+      if (s.kind !== 'web' && s.deviceId) {
+        setSelectedDeviceId(s.deviceId);
+        void callTool('app_save_prefs', {
+          deviceKind: s.kind,
+          deviceId: s.deviceId,
+        });
+      }
+      setSelectedConfig(s.configName || '');
+      setActiveSessionId(s.id);
+    },
+    [callTool],
+  );
+
+  const handleRun = async (opts?: { replaceOtherDevices?: boolean; deviceId?: string }) => {
     if (!selectedTarget) return;
-    setBusyAction('run');
+    const chosenDeviceId = opts?.deviceId ?? selectedDeviceId;
+    if (opts?.deviceId && opts.deviceId !== selectedDeviceId) {
+      setSelectedDeviceId(opts.deviceId);
+      void callTool('app_save_prefs', {
+        deviceKind: selectedTarget.kind,
+        deviceId: opts.deviceId,
+      });
+    }
+    setBusyAction(opts?.replaceOtherDevices ? 'replace_run' : 'run');
+    sessionMutationEpochRef.current += 1;
     try {
-      const res = await callTool<{ session?: SessionSummary }>('run_project', {
+      const res = await callTool<{ session?: SessionSummary; sessions?: SessionSummary[] }>('run_project', {
         targetId: selectedTarget.id,
-        deviceId: selectedDeviceId || undefined,
+        deviceId: chosenDeviceId || undefined,
         configName: selectedConfig || undefined,
-        worktreePath: selectedWorktreePath || undefined,
+        worktreePath: activeWorktree?.path || selectedWorktreePath || undefined,
+        replaceOtherDevices: opts?.replaceOtherDevices || undefined,
       });
       if (res?.session) {
-        setActiveSessionId(res.session.id);
+        applyStartedSession(res.session, res.sessions);
         setActiveTab('console');
-        showToast(`已启动 ${res.session.label}`);
+        const devLabel = res.session.deviceName ? ` (${res.session.deviceName})` : '';
+        showToast(
+          opts?.replaceOtherDevices
+            ? `已切换并启动 ${res.session.label}${devLabel}`
+            : `已启动 ${res.session.label}${devLabel}`,
+        );
       }
     } finally {
       setBusyAction('');
@@ -1149,12 +1554,14 @@ export function AppView() {
   const handleRerun = async () => {
     if (!activeSession) return;
     setBusyAction('rerun');
+    sessionMutationEpochRef.current += 1;
     try {
-      const res = await callTool<{ session?: SessionSummary }>('rerun_session', {
+      const res = await callTool<{ session?: SessionSummary; sessions?: SessionSummary[] }>('rerun_session', {
         sessionId: activeSession.id,
+        configName: selectedConfig,
       });
       if (res?.session) {
-        setActiveSessionId(res.session.id);
+        applyStartedSession(res.session, res.sessions);
         showToast('正在完整重新运行...');
       }
     } finally {
@@ -1162,12 +1569,63 @@ export function AppView() {
     }
   };
 
+  const handleBatchSessionAction = async (
+    action: 'hot_reload_all' | 'hot_restart_all' | 'stop_all_for_target',
+  ) => {
+    if (!selectedTarget || !effectiveTargetPath) return;
+    setBusyAction(`batch:${action}`);
+    if (action !== 'hot_reload_all') {
+      sessionMutationEpochRef.current += 1;
+    }
+    try {
+      const res = await callTool<{
+        ok?: boolean;
+        message?: string;
+        sessions?: SessionSummary[];
+      }>('app_batch_session_action', {
+        action,
+        targetPath: effectiveTargetPath,
+        kind: selectedTarget.kind,
+      });
+      if (res?.sessions) {
+        if (action !== 'hot_reload_all') sessionMutationEpochRef.current += 1;
+        setSessions(res.sessions);
+      }
+      if (res?.message) showToast(res.message);
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleDismissSession = async (sessionId: string) => {
+    sessionMutationEpochRef.current += 1;
+    const res = await callTool<{ ok?: boolean; sessions?: SessionSummary[] }>('app_dismiss_session', {
+      sessionId,
+    });
+    if (res?.sessions) {
+      sessionMutationEpochRef.current += 1;
+      setSessions(res.sessions);
+    } else {
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    }
+  };
+
   const handleStop = async (targetSessionId?: string) => {
     const sid = targetSessionId || activeSession?.id;
     if (!sid) return;
     setBusyAction('stop');
+    sessionMutationEpochRef.current += 1;
     try {
-      await callTool('stop_session', { sessionId: sid });
+      const res = await callTool<{ session?: SessionSummary; sessions?: SessionSummary[] }>('stop_session', {
+        sessionId: sid,
+      });
+      if (res?.sessions) {
+        sessionMutationEpochRef.current += 1;
+        setSessions(res.sessions);
+      } else if (res?.session) {
+        sessionMutationEpochRef.current += 1;
+        setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
+      }
       showToast('已发送停止信号');
     } finally {
       setBusyAction('');
@@ -1190,15 +1648,47 @@ export function AppView() {
   const handleHotRestart = async () => {
     if (!activeSession) return;
     setBusyAction('restart');
+    sessionMutationEpochRef.current += 1;
     try {
-      const res = await callTool<{ ok?: boolean; message?: string }>('hot_restart', {
+      const res = await callTool<{
+        ok?: boolean;
+        message?: string;
+        session?: SessionSummary;
+        sessions?: SessionSummary[];
+      }>('hot_restart', {
         sessionId: activeSession.id,
       });
+      if (res?.session) {
+        applyStartedSession(res.session, res.sessions);
+      }
       if (res?.message) showToast(res.message);
     } finally {
       setBusyAction('');
     }
   };
+
+  const handleSelectDevice = useCallback(
+    (deviceId: string) => {
+      setSelectedDeviceId(deviceId);
+      const existingSess = targetSessionByDeviceId.get(deviceId);
+      if (existingSess) {
+        setSelectedConfig(existingSess.configName || '');
+      }
+      if (!selectedTarget) return;
+      setPrefs((prev) => ({
+        ...prev,
+        selectedDevicesByKind: {
+          ...prev.selectedDevicesByKind,
+          [selectedTarget.kind]: deviceId,
+        },
+      }));
+      void callTool('app_save_prefs', {
+        deviceKind: selectedTarget.kind,
+        deviceId,
+      });
+    },
+    [selectedTarget, targetSessionByDeviceId, callTool],
+  );
 
   const handleRefreshAll = async () => {
     setBusyAction('refresh');
@@ -1209,6 +1699,9 @@ export function AppView() {
       if (data) {
         setProjects(data.projects);
         setDevices(data.devices);
+        const now = Date.now();
+        lastDeviceRefreshAtRef.current = now;
+        lastFullDeviceRefreshAtRef.current = now;
         setSessions(data.sessions);
         if (data.packageJobs) setPackageJobs(data.packageJobs);
         if (data.maintenanceTasks) setActiveMaintenanceTasks(data.maintenanceTasks);
@@ -1254,10 +1747,15 @@ export function AppView() {
       });
       try {
         if (task.category === 'session') {
-          const res = await callTool<{ session?: SessionSummary }>('stop_session', {
+          sessionMutationEpochRef.current += 1;
+          const res = await callTool<{ session?: SessionSummary; sessions?: SessionSummary[] }>('stop_session', {
             sessionId: task.id,
           });
-          if (res?.session) {
+          if (res?.sessions) {
+            sessionMutationEpochRef.current += 1;
+            setSessions(res.sessions);
+          } else if (res?.session) {
+            sessionMutationEpochRef.current += 1;
             setSessions((prev) => prev.map((s) => (s.id === res.session!.id ? res.session! : s)));
           }
           showToast(`已停止运行：${task.title}`);
@@ -1295,6 +1793,7 @@ export function AppView() {
 
   const handleStopAllTasks = useCallback(async () => {
     setStoppingAllTasks(true);
+    sessionMutationEpochRef.current += 1;
     try {
       const res = await callTool<{
         ok?: boolean;
@@ -1303,7 +1802,10 @@ export function AppView() {
         packageJobs?: PackageJobSummary[];
         maintenanceTasks?: MaintenanceTaskSummary[];
       }>('app_stop_all_tasks', {});
-      if (res?.sessions) setSessions(res.sessions);
+      if (res?.sessions) {
+        sessionMutationEpochRef.current += 1;
+        setSessions(res.sessions);
+      }
       if (res?.packageJobs) setPackageJobs(res.packageJobs);
       if (res?.maintenanceTasks) setActiveMaintenanceTasks(res.maintenanceTasks);
       if (res?.message) showToast(res.message);
@@ -1316,6 +1818,20 @@ export function AppView() {
     (task: ActiveTaskItem) => {
       if (task.targetId) {
         const tgt = allTargets.find((t) => t.id === task.targetId);
+        const sessObj = task.category === 'session' ? sessions.find((s) => s.id === task.id) : undefined;
+        const matchedWt =
+          tgt && task.targetPath
+            ? tgt.worktrees?.find((w) => pathsEqualUi(w.projectPath, task.targetPath, isWindowsHost))
+            : undefined;
+        const nextWtVal = matchedWt && !matchedWt.isDefaultForTarget ? matchedWt.path : '';
+        if (task.targetId !== selectedTarget?.id) {
+          pendingJumpRef.current = {
+            targetId: task.targetId,
+            worktreePath: nextWtVal,
+            deviceId: sessObj?.deviceId,
+            configName: sessObj ? sessObj.configName || '' : undefined,
+          };
+        }
         setSelectedTargetId(task.targetId);
         if (tgt) {
           const parentProj = projects.find((p) => p.id === tgt.projectId);
@@ -1327,19 +1843,23 @@ export function AppView() {
               return next;
             });
           }
-          const matchedWt = task.targetPath
-            ? tgt.worktrees?.find((w) => w.projectPath === task.targetPath)
-            : undefined;
-          setSelectedWorktreePath(
-            matchedWt && !matchedWt.isDefaultForTarget ? matchedWt.path : '',
-          );
+          setSelectedWorktreePath(nextWtVal);
         }
         if (task.category === 'session') {
+          if (sessObj?.deviceId && sessObj.kind !== 'web') {
+            setSelectedDeviceId(sessObj.deviceId);
+          }
+          if (sessObj) {
+            setSelectedConfig(sessObj.configName || '');
+          }
           setActiveSessionId(task.id);
         } else {
-          const matchedSess = sessions.find(
-            (s) => (task.targetPath ? s.targetPath === task.targetPath : s.targetId === task.targetId),
-          );
+          const matchedSess = task.targetPath
+            ? findPreferredSession(sessions, task.targetPath, task.kind, isWindowsHost)
+            : sessions.find((s) => s.targetId === task.targetId);
+          if (matchedSess?.deviceId && matchedSess.kind !== 'web') {
+            setSelectedDeviceId(matchedSess.deviceId);
+          }
           setActiveSessionId(matchedSess ? matchedSess.id : '');
         }
         void callTool('app_save_prefs', { selectedTargetId: task.targetId });
@@ -1347,7 +1867,7 @@ export function AppView() {
       setActiveTab(task.focusTab);
       setShowTasksModal(false);
     },
-    [allTargets, projects, sessions, callTool],
+    [allTargets, projects, sessions, selectedTarget?.id, isWindowsHost, callTool],
   );
 
   const handleSelectNetItem = async (item: NetworkEntrySummary) => {
@@ -1822,6 +2342,27 @@ export function AppView() {
       activeSession.status === 'starting' ||
       activeSession.status === 'reloading' ||
       activeSession.status === 'stopping');
+
+  const hasConfigChanged = Boolean(
+    activeSession &&
+      isSessionActive &&
+      (activeSession.configName || '') !== (selectedConfig || ''),
+  );
+
+  const showDeviceSessionBar = Boolean(
+    selectedTarget &&
+      selectedTarget.kind !== 'web' &&
+      (activeTab === 'console' || activeTab === 'network') &&
+      (barSessions.length >= 2 || (liveTargetSessions.length >= 1 && !activeSession)),
+  );
+
+  const readyFlutterCount = useMemo(
+    () =>
+      liveTargetSessions.filter(
+        (s) => s.kind === 'flutter' && Boolean(s.appId) && (s.status === 'running' || s.status === 'reloading'),
+      ).length,
+    [liveTargetSessions],
+  );
 
   const configOptions = useMemo(() => {
     if (!selectedTarget) return [];
@@ -2317,40 +2858,25 @@ export function AppView() {
           )}
 
           {selectedTarget && selectedTarget.kind !== 'web' && (
-            <div className="select-wrap">
-              <span className="select-icon">
-                <IconSmartphone size={12} />
-              </span>
-              <select
-                className="select-box with-icon"
-                value={selectedDeviceId}
-                onChange={(e) => {
-                  setSelectedDeviceId(e.target.value);
-                  void callTool('app_save_prefs', {
-                    deviceKind: selectedTarget.kind,
-                    deviceId: e.target.value,
-                  });
-                }}
-                title="选择运行设备或模拟器"
-              >
-                {compatibleDevices.length === 0 ? (
-                  <option value="">未检测到可用设备</option>
-                ) : (
-                  compatibleDevices.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.state === 'connected' || d.state === 'booted' ? '● ' : '○ '}
-                      {d.name}
-                      {d.sdk ? ` (${d.sdk})` : ''}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
+            <DevicePopover
+              devices={compatibleDevices}
+              selectedDeviceId={selectedDeviceId}
+              sessionByDeviceId={targetSessionByDeviceId}
+              fallbackDeviceName={activeSession?.deviceName}
+              refreshing={refreshingDevices || busyAction === 'refresh'}
+              onOpen={() => void refreshDevices({ full: false, silent: false })}
+              onRefresh={() => void refreshDevices({ full: true, silent: false, showFeedback: true })}
+              onSelect={handleSelectDevice}
+              onOpenDevicesTab={() => {
+                setActiveTab('tasks');
+                void refreshDevices({ full: false, silent: false });
+              }}
+            />
           )}
 
           {configOptions.length > 0 && (
             <select
-              className="select-box"
+              className={`select-box ${hasConfigChanged ? 'config-dirty' : ''}`}
               value={selectedConfig}
               onChange={(e) => {
                 setSelectedConfig(e.target.value);
@@ -2361,7 +2887,11 @@ export function AppView() {
                   });
                 }
               }}
-              title="选择运行脚本 / Scheme / 配置"
+              title={
+                hasConfigChanged
+                  ? '运行配置已变更，点击右侧「重跑」按新配置冷重启'
+                  : '选择运行脚本 / Scheme / 配置'
+              }
             >
               {configOptions.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -2374,15 +2904,40 @@ export function AppView() {
           {/* Primary Runtime Action Controls */}
           <div className="toolbar-group" style={{ marginLeft: 'auto' }}>
             {!isSessionActive ? (
-              <button
-                type="button"
-                className="btn btn-run"
-                onClick={handleRun}
-                disabled={!selectedTarget || Boolean(busyAction)}
-              >
-                <IconPlay size={11} />
-                <span>运行</span>
-              </button>
+              selectedTarget && selectedTarget.kind !== 'web' && liveTargetSessions.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-run"
+                    onClick={() => void handleRun()}
+                    disabled={Boolean(busyAction)}
+                    title={`在 ${selectedDeviceObj?.name || '所选设备'} 上并行启动，保留已运行的其他 ${liveTargetSessions.length} 台设备`}
+                  >
+                    <IconPlay size={11} />
+                    <span>{busyAction === 'run' ? '启动中...' : '并行运行'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleRun({ replaceOtherDevices: true })}
+                    disabled={Boolean(busyAction)}
+                    title="停止当前工作树的其他运行中设备，并切换至此设备运行"
+                  >
+                    <IconRerun size={11} />
+                    <span>{busyAction === 'replace_run' ? '切换中...' : '替换运行'}</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-run"
+                  onClick={() => void handleRun()}
+                  disabled={!selectedTarget || Boolean(busyAction)}
+                >
+                  <IconPlay size={11} />
+                  <span>{busyAction === 'run' ? '启动中...' : '运行'}</span>
+                </button>
+              )
             ) : (
               <>
                 {activeSession?.kind === 'flutter' && (
@@ -2391,7 +2946,7 @@ export function AppView() {
                     className="btn btn-reload"
                     onClick={handleHotReload}
                     disabled={!activeSession.appId || busyAction === 'reload'}
-                    title="Flutter Hot Reload"
+                    title={`对 ${activeSession.deviceName || '当前设备'} 执行 Flutter Hot Reload`}
                   >
                     <IconZap size={12} />
                     <span>热重载</span>
@@ -2409,19 +2964,24 @@ export function AppView() {
                 </button>
                 <button
                   type="button"
-                  className="btn"
+                  className={`btn ${hasConfigChanged ? 'btn-config-dirty' : ''}`}
                   onClick={handleRerun}
                   disabled={busyAction === 'rerun'}
-                  title="完整冷重启 (Full Rerun)"
+                  title={
+                    hasConfigChanged
+                      ? `配置已更改为「${selectedConfig || 'Debug'}」，点击按新配置完整重跑`
+                      : '完整冷重启 (Full Rerun)'
+                  }
                 >
                   <IconRerun size={12} />
                   <span>重跑</span>
+                  {hasConfigChanged && <span className="dirty-dot" aria-hidden="true" />}
                 </button>
                 <button
                   type="button"
                   className="btn btn-stop"
                   onClick={() => void handleStop()}
-                  title="停止运行（停止中再点强制结束）"
+                  title="停止当前设备运行（停止中再点强制结束）"
                 >
                   <IconStop size={10} />
                   <span>停止</span>
@@ -2484,7 +3044,10 @@ export function AppView() {
             <button
               type="button"
               className={`tab-btn ${activeTab === 'tasks' ? 'active' : ''}`}
-              onClick={() => setActiveTab('tasks')}
+              onClick={() => {
+                setActiveTab('tasks');
+                void refreshDevices({ full: false, silent: false });
+              }}
             >
               {activeMaintenanceTasks.some(
                 (m) =>
@@ -2500,7 +3063,11 @@ export function AppView() {
             {sessions
               .filter(
                 (s) =>
-                  s.targetPath !== effectiveTargetPath &&
+                  !(
+                    selectedTarget &&
+                    pathsEqualUi(s.targetPath, effectiveTargetPath, isWindowsHost) &&
+                    s.kind === selectedTarget.kind
+                  ) &&
                   (s.status === 'running' || s.status === 'starting' || s.status === 'reloading'),
               )
               .slice(0, 2)
@@ -2511,27 +3078,57 @@ export function AppView() {
                   tabIndex={0}
                   className="session-pill"
                   onClick={() => {
-                    setSelectedTargetId(s.targetId);
                     const tgt = allTargets.find((t) => t.id === s.targetId);
-                    const matchedWt = tgt?.worktrees?.find((w) => w.projectPath === s.targetPath);
-                    setSelectedWorktreePath(matchedWt && !matchedWt.isDefaultForTarget ? matchedWt.path : '');
+                    const matchedWt = tgt?.worktrees?.find((w) =>
+                      pathsEqualUi(w.projectPath, s.targetPath, isWindowsHost),
+                    );
+                    const nextWtVal = matchedWt && !matchedWt.isDefaultForTarget ? matchedWt.path : '';
+                    if (s.targetId !== selectedTarget?.id) {
+                      pendingJumpRef.current = {
+                        targetId: s.targetId,
+                        worktreePath: nextWtVal,
+                        deviceId: s.deviceId,
+                        configName: s.configName || '',
+                      };
+                    }
+                    setSelectedTargetId(s.targetId);
+                    setSelectedWorktreePath(nextWtVal);
+                    if (s.kind !== 'web' && s.deviceId) {
+                      setSelectedDeviceId(s.deviceId);
+                    }
+                    setSelectedConfig(s.configName || '');
                     setActiveSessionId(s.id);
                     void callTool('app_save_prefs', { selectedTargetId: s.targetId });
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
-                      setSelectedTargetId(s.targetId);
                       const tgt = allTargets.find((t) => t.id === s.targetId);
-                      const matchedWt = tgt?.worktrees?.find((w) => w.projectPath === s.targetPath);
-                      setSelectedWorktreePath(matchedWt && !matchedWt.isDefaultForTarget ? matchedWt.path : '');
+                      const matchedWt = tgt?.worktrees?.find((w) =>
+                        pathsEqualUi(w.projectPath, s.targetPath, isWindowsHost),
+                      );
+                      const nextWtVal = matchedWt && !matchedWt.isDefaultForTarget ? matchedWt.path : '';
+                      if (s.targetId !== selectedTarget?.id) {
+                        pendingJumpRef.current = {
+                          targetId: s.targetId,
+                          worktreePath: nextWtVal,
+                          deviceId: s.deviceId,
+                          configName: s.configName || '',
+                        };
+                      }
+                      setSelectedTargetId(s.targetId);
+                      setSelectedWorktreePath(nextWtVal);
+                      if (s.kind !== 'web' && s.deviceId) {
+                        setSelectedDeviceId(s.deviceId);
+                      }
+                      setSelectedConfig(s.configName || '');
                       setActiveSessionId(s.id);
                       void callTool('app_save_prefs', { selectedTargetId: s.targetId });
                     }
                   }}
-                  title={`后台运行中 (${s.targetPath}) · 点击切换`}
+                  title={`后台运行中 (${s.deviceName ? `${s.deviceName} · ` : ''}${s.targetPath}) · 点击切换`}
                 >
                   <span className={`status-dot ${s.status}`} />
-                  <span>{s.label}</span>
+                  <span>{s.deviceName ? `${s.label} · ${s.deviceName}` : s.label}</span>
                   <span
                     className="chip-close"
                     title="停止该后台会话"
@@ -2633,6 +3230,116 @@ export function AppView() {
             )}
           </div>
         </div>
+
+        {/* MULTI-DEVICE SESSION BAR (appears only when >=2 device sessions or switching to an unstarted device while another runs) */}
+        {showDeviceSessionBar && (
+          <div className="device-session-bar" role="tablist" aria-label="当前工作树多设备会话">
+            <div className="device-session-pills">
+              {barSessions.map((s) => {
+                const isFocused = activeSession?.id === s.id;
+                const live = isSessionLive(s.status);
+                const platformLabel = s.devicePlatform ? DEVICE_PLATFORM_LABELS[s.devicePlatform] : '';
+                return (
+                  <div
+                    key={s.id}
+                    role="tab"
+                    tabIndex={0}
+                    aria-selected={isFocused}
+                    className={`device-sess-pill ${isFocused ? 'active' : ''} ${!live ? 'inactive' : ''}`}
+                    onClick={() => handleFocusSession(s)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleFocusSession(s);
+                      }
+                    }}
+                    title={`${s.deviceName || s.deviceId || 'Default'}${s.configName ? ` · ${s.configName}` : ''} (${s.status.toUpperCase()}) · 点击切换查看日志与抓包`}
+                  >
+                    <span className={`status-dot ${s.status} ${live ? 'active-blink' : ''}`} />
+                    {platformLabel && <span className="device-sess-plat">{platformLabel}</span>}
+                    <span className="device-sess-name">{s.deviceName || s.deviceId || 'Default'}</span>
+                    {s.errorCount > 0 && <span className="count-badge err">{s.errorCount}</span>}
+                    <button
+                      type="button"
+                      className="chip-close"
+                      title={live ? '停止该设备会话' : '移除此已结束会话'}
+                      aria-label={live ? '停止该设备会话' : '移除此已结束会话'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (live) {
+                          void handleStop(s.id);
+                        } else {
+                          void handleDismissSession(s.id);
+                        }
+                      }}
+                    >
+                      <IconX size={10} />
+                    </button>
+                  </div>
+                );
+              })}
+
+              {!activeSession && selectedDeviceObj && (
+                <div
+                  className="device-sess-pill active staged"
+                  role="tab"
+                  aria-selected="true"
+                  title={`已选中 ${selectedDeviceObj.name}，尚未运行`}
+                >
+                  <span className="status-dot" />
+                  <span className="device-sess-plat">
+                    {DEVICE_PLATFORM_LABELS[selectedDeviceObj.platform]}
+                  </span>
+                  <span className="device-sess-name">{selectedDeviceObj.name}</span>
+                  <span className="device-sess-tag">未运行</span>
+                </div>
+              )}
+            </div>
+
+            {liveTargetSessions.length >= 2 && (
+              <div className="device-session-actions">
+                {selectedTarget?.kind === 'flutter' && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-reload btn-xs"
+                      disabled={readyFlutterCount === 0 || Boolean(busyAction)}
+                      onClick={() => void handleBatchSessionAction('hot_reload_all')}
+                      title={`同步对全部 ${readyFlutterCount} 台就绪 Flutter 设备执行 Hot Reload`}
+                    >
+                      <IconZap size={11} />
+                      <span>
+                        {busyAction === 'batch:hot_reload_all' ? '重载中...' : '全部热重载'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      disabled={readyFlutterCount === 0 || Boolean(busyAction)}
+                      onClick={() => void handleBatchSessionAction('hot_restart_all')}
+                      title={`同步对全部 ${readyFlutterCount} 台就绪 Flutter 设备执行 Hot Restart`}
+                    >
+                      <IconRotateCw size={11} />
+                      <span>
+                        {busyAction === 'batch:hot_restart_all' ? '重启中...' : '全部热重启'}
+                      </span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-stop btn-xs"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void handleBatchSessionAction('stop_all_for_target')}
+                  title={`一键停止当前工作树的全部 ${liveTargetSessions.length} 台设备`}
+                >
+                  <IconStop size={9} />
+                  <span>{busyAction === 'batch:stop_all_for_target' ? '停止中...' : '全停'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* TAB 1: CONSOLE */}
         {activeTab === 'console' && (
@@ -2743,17 +3450,60 @@ export function AppView() {
                       {selectedTarget.label}
                       {activeWorktree && !activeWorktree.isDefaultForTarget ? ` · ${activeWorktree.label}` : ''}
                     </div>
-                    <div className="empty-meta">{effectiveTargetPath}</div>
-                    <button
-                      type="button"
-                      className="btn btn-run"
-                      onClick={handleRun}
-                      disabled={Boolean(busyAction)}
-                      style={{ height: 34, padding: '0 22px', marginTop: 4 }}
-                    >
-                      <IconPlay size={12} />
-                      <span>立即运行</span>
-                    </button>
+                    {selectedDeviceObj && selectedTarget.kind !== 'web' && (
+                      <div className="empty-meta" style={{ color: 'var(--text-2)' }}>
+                        目标设备：{selectedDeviceObj.name}
+                        {selectedDeviceObj.sdk ? ` (${selectedDeviceObj.sdk})` : ''}
+                      </div>
+                    )}
+                    <div className="empty-meta">
+                      {liveTargetSessions.length > 0 && selectedTarget.kind !== 'web'
+                        ? `当前工作树已有 ${liveTargetSessions.length} 台设备运行中（${liveTargetSessions.map((s) => s.deviceName || s.deviceId || 'Default').join('、')}）`
+                        : effectiveTargetPath}
+                    </div>
+                    {liveTargetSessions.length > 0 && selectedTarget.kind !== 'web' ? (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center', marginTop: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-run"
+                          onClick={() => void handleRun()}
+                          disabled={Boolean(busyAction)}
+                          style={{ height: 34, padding: '0 18px' }}
+                        >
+                          <IconPlay size={12} />
+                          <span>并行运行</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void handleRun({ replaceOtherDevices: true })}
+                          disabled={Boolean(busyAction)}
+                          style={{ height: 34, padding: '0 14px' }}
+                        >
+                          <IconRerun size={12} />
+                          <span>停止旧设备并运行</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => handleFocusSession(liveTargetSessions[0])}
+                          style={{ height: 34, padding: '0 14px' }}
+                        >
+                          <span>返回查看 {liveTargetSessions[0].deviceName || '运行中设备'}</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-run"
+                        onClick={() => void handleRun()}
+                        disabled={Boolean(busyAction)}
+                        style={{ height: 34, padding: '0 22px', marginTop: 4 }}
+                      >
+                        <IconPlay size={12} />
+                        <span>立即运行</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="empty-card">
@@ -3228,12 +3978,16 @@ export function AppView() {
                       <button
                         type="button"
                         className="btn btn-run"
-                        onClick={handleRun}
+                        onClick={() => void handleRun()}
                         disabled={Boolean(busyAction)}
                         style={{ height: 32, padding: '0 18px' }}
                       >
                         <IconPlay size={11} />
-                        <span>立即运行 {selectedTarget.label}</span>
+                        <span>
+                          {selectedTarget.kind !== 'web' && liveTargetSessions.length > 0
+                            ? `在 ${selectedDeviceObj?.name || '所选设备'} 并行运行`
+                            : `立即运行 ${selectedTarget.label}`}
+                        </span>
                       </button>
                     )}
                     <button
@@ -3740,18 +4494,30 @@ export function AppView() {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={handleRefreshAll}
-                    disabled={busyAction === 'refresh'}
+                    onClick={() => void refreshDevices({ full: true, silent: false, showFeedback: true })}
+                    disabled={refreshingDevices || busyAction === 'refresh'}
                   >
-                    <IconRefresh size={12} className={busyAction === 'refresh' ? 'spin' : ''} />
+                    <IconRefresh
+                      size={12}
+                      className={refreshingDevices || busyAction === 'refresh' ? 'spin' : ''}
+                    />
                     <span>重新扫描</span>
                   </button>
                 </div>
-                {devices.map((d) => (
+                {devices.map((d) => {
+                  const devSess = targetSessionByDeviceId.get(d.id);
+                  const devLive = Boolean(devSess && isSessionLive(devSess.status));
+                  const canRunOnDevice = Boolean(
+                    selectedTarget &&
+                      selectedTarget.kind !== 'web' &&
+                      (d.state === 'connected' || d.state === 'booted') &&
+                      isDeviceCompatibleWithTarget(d, selectedTarget, activeTargetDeviceIds),
+                  );
+                  return (
                   <div key={d.id} className="device-row">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                       <span
-                        className={`status-dot ${d.state === 'connected' || d.state === 'booted' ? 'running' : ''}`}
+                        className={`status-dot ${devLive ? 'running active-blink' : d.state === 'connected' || d.state === 'booted' ? 'running' : ''}`}
                       />
                       <span className="device-icon-wrap">
                         {d.platform === 'android' ? (
@@ -3770,6 +4536,43 @@ export function AppView() {
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      {devLive && devSess && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              handleFocusSession(devSess);
+                              setActiveTab('console');
+                            }}
+                          >
+                            查看日志
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-stop btn-sm"
+                            onClick={() => void handleStop(devSess.id)}
+                          >
+                            停止
+                          </button>
+                        </>
+                      )}
+                      {!devLive && canRunOnDevice && (
+                        <button
+                          type="button"
+                          className="btn btn-run btn-sm"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => void handleRun({ deviceId: d.id })}
+                          title={
+                            liveTargetSessions.length > 0
+                              ? `在 ${d.name} 上并行运行 ${selectedTarget?.label}`
+                              : `在 ${d.name} 上运行 ${selectedTarget?.label}`
+                          }
+                        >
+                          <IconPlay size={10} />
+                          <span>{liveTargetSessions.length > 0 ? '并行运行' : '运行'}</span>
+                        </button>
+                      )}
                       {d.platform === 'ios' && d.isEmulator && d.state === 'shutdown' ? (
                         <button
                           type="button"
@@ -3815,12 +4618,13 @@ export function AppView() {
                         >
                           启动 AVD
                         </button>
-                      ) : (
+                      ) : !devLive && !canRunOnDevice ? (
                         <span className="connected-badge">已连接</span>
-                      )}
+                      ) : null}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>

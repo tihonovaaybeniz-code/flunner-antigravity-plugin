@@ -878,6 +878,46 @@ html[data-theme="light"] .wt-popover {
   color: var(--text-1);
 }
 
+.device-trigger {
+  max-width: 196px;
+}
+
+.device-trigger-dot {
+  flex-shrink: 0;
+}
+
+.device-popover {
+  width: 324px;
+  max-width: min(340px, 88vw);
+}
+
+.device-popover.align-right {
+  left: auto;
+  right: 0;
+}
+
+.device-pop-head {
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.device-pop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.device-pop-syncing {
+  font-size: 10.5px;
+  font-weight: 540;
+  color: var(--accent);
+}
+
+.device-pop-hint {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
 .wt-pop-list {
   max-height: 290px;
   overflow-y: auto;
@@ -903,6 +943,10 @@ html[data-theme="light"] .wt-popover {
 
 .wt-pop-item .status-dot {
   margin-top: 5px;
+}
+
+.wt-pop-item .git-row-lead .status-dot {
+  margin-top: 0;
 }
 
 .wt-pop-item:hover:not(:disabled) {
@@ -1077,6 +1121,26 @@ html[data-theme="light"] .wt-popover {
   gap: 5px;
 }
 
+.btn-xs {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.select-box.config-dirty,
+.btn-config-dirty {
+  border-color: var(--amber-border);
+}
+
+.dirty-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--amber-text);
+  flex-shrink: 0;
+}
+
 .btn-full { width: 100%; }
 
 /* ============================================================================
@@ -1235,6 +1299,121 @@ html:not([data-theme="light"]) .tab-btn.active .count-badge:not(.err) {
   transition: filter 140ms;
 }
 .status-pill-link:hover { filter: brightness(1.06); }
+
+/* ============================================================================
+ * MULTI-DEVICE SESSION BAR (Conditional: only rendered when >=2 devices or staged)
+ * ============================================================================ */
+.device-session-bar {
+  min-height: 36px;
+  padding: 5px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-sheet-sub);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.device-session-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.device-session-pills::-webkit-scrollbar { display: none; }
+
+.device-sess-pill {
+  height: 25px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5.5px;
+  padding: 0 6px 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-control);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 520;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
+}
+
+.device-sess-pill:hover {
+  background: var(--surface-control-hover);
+  color: var(--text-1);
+  border-color: var(--border-strong);
+}
+
+.device-sess-pill.active {
+  background: var(--accent-pill-bg);
+  border-color: var(--accent-pill-border);
+  color: var(--accent-pill-text);
+  font-weight: 600;
+  box-shadow: var(--pill-shadow);
+}
+
+.device-sess-pill.staged {
+  border-style: dashed;
+  padding-right: 9px;
+  cursor: default;
+}
+
+.device-sess-pill.inactive:not(.active) {
+  opacity: 0.72;
+}
+
+.device-sess-plat {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.76;
+  letter-spacing: 0.01em;
+}
+
+.device-sess-name {
+  max-width: 145px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-sess-tag {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-control);
+  color: var(--text-2);
+}
+
+.device-sess-pill.active .device-sess-tag {
+  background: rgba(255, 255, 255, 0.16);
+  color: inherit;
+}
+
+html[data-theme="light"] .device-sess-pill.active .device-sess-tag {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.device-sess-pill.active .chip-close {
+  color: inherit;
+  opacity: 0.78;
+}
+.device-sess-pill.active .chip-close:hover {
+  opacity: 1;
+}
+
+.device-session-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
 
 /* ============================================================================
  * SUBTOOLBAR & SEGMENTED CONTROLS

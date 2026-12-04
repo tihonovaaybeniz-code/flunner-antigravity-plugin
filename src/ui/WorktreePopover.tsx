@@ -247,7 +247,7 @@ export function WorktreePopover({
 
   const renderWorktreeRow = (wt: WorktreeInfo) => {
     const isSelected = activeWorktree?.path === wt.path;
-    const runningSess = sessions.find(
+    const runningSessions = sessions.filter(
       (s) =>
         s.targetPath === wt.projectPath &&
         (s.status === 'running' || s.status === 'starting' || s.status === 'reloading'),
@@ -291,7 +291,11 @@ export function WorktreePopover({
               {wt.isMain ? '主工作树' : wt.folderName}
             </span>
             <div className="wt-item-tags">
-              {runningSess && <span className="wt-mini-tag running">运行中</span>}
+              {runningSessions.length > 0 && (
+                <span className="wt-mini-tag running">
+                  {runningSessions.length > 1 ? `${runningSessions.length} 设备运行` : '运行中'}
+                </span>
+              )}
               {runningPkg && <span className="wt-mini-tag dirty">打包中</span>}
               {runningMaint && <span className="wt-mini-tag dirty">任务中</span>}
               {typeof wt.dirtyCount === 'number' && wt.dirtyCount > 0 && (

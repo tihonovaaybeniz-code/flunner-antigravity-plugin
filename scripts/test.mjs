@@ -1,25 +1,36 @@
 import { execFileSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildSync } from 'esbuild';
 
-const outfile = join(tmpdir(), `flunner-xplat-${process.pid}.test.mjs`);
+const testDir = 'src/server/__tests__';
+const testFiles = readdirSync(testDir)
+  .filter((f) => f.endsWith('.test.ts'))
+  .sort();
 
-buildSync({
-  entryPoints: ['src/server/__tests__/crossPlatform.test.ts'],
-  bundle: true,
-  platform: 'node',
-  format: 'esm',
-  target: 'node20',
-  outfile,
-  banner: {
-    js: "import { createRequire as __flunnerTestRequire } from 'node:module'; const require = __flunnerTestRequire(import.meta.url);",
-  },
-});
-
+const outfiles = [];
 try {
-  execFileSync(process.execPath, ['--test', outfile], { stdio: 'inherit' });
+  for (const file of testFiles) {
+    const base = file.replace(/\.test\.ts$/, '');
+    const outfile = join(tmpdir(), `flunner-${base}-${process.pid}.test.mjs`);
+    outfiles.push(outfile);
+    buildSync({
+      entryPoints: [join(testDir, file)],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      outfile,
+      banner: {
+        js: "import { createRequire as __flunnerTestRequire } from 'node:module'; const require = __flunnerTestRequire(import.meta.url);",
+      },
+    });
+  }
+
+  execFileSync(process.execPath, ['--test', ...outfiles], { stdio: 'inherit' });
 } finally {
-  rmSync(outfile, { force: true });
+  for (const outfile of outfiles) {
+    rmSync(outfile, { force: true });
+  }
 }

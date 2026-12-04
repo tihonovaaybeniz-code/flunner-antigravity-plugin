@@ -271,6 +271,9 @@ function detectTargetsInDir(
   if (entrySet.has('pubspec.yaml') && isRunnableFlutterApp(dirPath, entrySet)) {
     isFlutterHere = true;
     const { fvmVersion } = resolveFlutterCommand(dirPath);
+    const flutterPlatforms = (
+      ['android', 'ios', 'web', 'macos', 'windows', 'linux'] as const
+    ).filter((p) => entrySet.has(p));
     out.push({
       id: `${projectId}::${dirPath}::flutter`,
       projectId,
@@ -281,6 +284,7 @@ function detectTargetsInDir(
       relativePath: rel,
       kind: 'flutter',
       fvmVersion,
+      flutterPlatforms: flutterPlatforms.length > 0 ? flutterPlatforms : undefined,
       launchConfigs,
     });
   }
@@ -595,7 +599,12 @@ export async function pruneWorktrees(dirPath: string): Promise<{ ok: boolean; me
 
 export function resolveEffectiveTargetPath(target: RunnableTarget, worktreePath?: string): string {
   const wt = worktreePath?.trim();
-  if (!wt) return target.targetPath;
+  if (!wt) {
+    const defaultWt = target.worktrees?.find(
+      (w) => w.isDefaultForTarget && w.exists && !w.prunable && w.targetExists,
+    );
+    return defaultWt ? defaultWt.projectPath : target.targetPath;
+  }
   const canonWt = canonicalPath(wt);
 
   // 1. Exact match against pre-resolved worktrees (matches either worktree root or resolved projectPath)
@@ -603,6 +612,11 @@ export function resolveEffectiveTargetPath(target: RunnableTarget, worktreePath?
     (w) => pathsEqual(canonicalPath(w.path), canonWt) || pathsEqual(canonicalPath(w.projectPath), canonWt),
   );
   if (matched) return matched.projectPath;
+
+  // 1b. Direct match against targetPath itself (e.g., rerun of a non-Git nested target)
+  if (pathsEqual(canonWt, canonicalPath(target.targetPath))) {
+    return target.targetPath;
+  }
 
   // 2. Fallback using gitSubpath (accurate even when project lives under `<repo>/flutter`!)
   if (target.gitSubpath) {
