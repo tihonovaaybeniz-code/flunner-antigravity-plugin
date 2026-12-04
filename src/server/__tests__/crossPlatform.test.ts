@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -24,13 +25,13 @@ import {
   pathsEqual,
 } from '../projects.js';
 
-function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
+async function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'flunner-xplat-test-'));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      rmSync(dir, { recursive: true, force: true });
-    });
+  try {
+    await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
 }
 
 describe('Windows cmd.exe argument escaping & command builder', () => {

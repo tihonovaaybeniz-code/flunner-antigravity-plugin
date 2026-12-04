@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -7,13 +8,13 @@ import type { DeviceInfo, RunnableTarget, WorktreeInfo } from '../../shared/type
 import { pathsEqual, resolveEffectiveTargetPath } from '../projects.js';
 import { RunnerManager } from '../runner.js';
 
-function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
+async function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'flunner-runner-test-')));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      rmSync(dir, { recursive: true, force: true });
-    });
+  try {
+    await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+  }
 }
 
 async function waitFor(
