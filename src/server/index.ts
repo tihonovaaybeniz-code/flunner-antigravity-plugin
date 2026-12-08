@@ -81,7 +81,7 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: 'flunner-workbench',
-    version: '0.3.0',
+    version: '0.3.1',
   });
 
   // 1. Register single-file HTML MCP App resource

@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import type { DeviceInfo, RunnableTarget, WorktreeInfo } from '../../shared/types.js';
 import { pathsEqual, resolveEffectiveTargetPath } from '../projects.js';
-import { RunnerManager } from '../runner.js';
+import {
+  isSourcePackagesCorruptionError,
+  resolveIosDerivedDataDir,
+  RunnerManager,
+} from '../runner.js';
 
 async function withTempDir(fn: (dir: string) => void | Promise<void>): Promise<void> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'flunner-runner-test-')));
@@ -463,5 +467,46 @@ describe('RunnerManager multi-device Flutter sessions', () => {
         await runner.stopAllActive();
       }
     });
+  });
+});
+
+describe('iOS Xcode derivedData & SourcePackages recovery helpers', () => {
+  it('stores macOS derivedDir under ~/Library/Caches/flunner-xcode-derived instead of tmpdir', () => {
+    const dir = resolveIosDerivedDataDir('target-1', '/Users/dev/app', {
+      isMac: true,
+      homeDir: '/Users/dev',
+      tempDir: '/var/folders/tmp',
+    });
+    assert.match(dir, /^\/Users\/dev\/Library\/Caches\/flunner-xcode-derived\/ios-[0-9a-f]{16}$/);
+    assert.equal(
+      dir,
+      resolveIosDerivedDataDir('target-1', '/Users/dev/app', {
+        isMac: true,
+        homeDir: '/Users/dev',
+        tempDir: '/var/folders/tmp',
+      }),
+    );
+  });
+
+  it('detects SourcePackages corruption errors while ignoring normal compile failures', () => {
+    assert.equal(
+      isSourcePackagesCorruptionError(
+        'xcodebuild: error: Could not resolve package dependencies:\n  The file “workspace-state.json” couldn’t be opened because there is no such file.',
+      ),
+      true,
+    );
+    assert.equal(
+      isSourcePackagesCorruptionError(
+        'fatal: not a git repository: /Users/dev/Library/Caches/flunner-xcode-derived/ios-123/SourcePackages/repositories/foo',
+      ),
+      true,
+    );
+    assert.equal(
+      isSourcePackagesCorruptionError(
+        '/Users/dev/app/Sources/ContentView.swift:12:5: error: cannot find \'missingSymbol\' in scope\n** BUILD FAILED **',
+      ),
+      false,
+    );
+    assert.equal(isSourcePackagesCorruptionError(''), false);
   });
 });

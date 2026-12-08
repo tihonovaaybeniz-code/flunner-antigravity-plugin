@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "flunner",
   "displayName": "Flunner",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Multi-platform project workbench inside Antigravity for Flutter, Web, Android, and iOS: run, hot reload, live logs, Dart VM Service network inspector, multi-channel packaging, Git worktrees, and AI debugging.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

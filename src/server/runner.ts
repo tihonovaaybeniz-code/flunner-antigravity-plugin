@@ -1,7 +1,7 @@
 import { type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type {
   DeviceInfo,
@@ -50,6 +50,40 @@ import type { RsaKeyStore } from './networkCrypto.js';
 import { LocalNetworkProxy, ProxyCaManager } from './networkProxy.js';
 import { VmServiceInspector } from './vmService.js';
 import { CdpNetworkInspector, NodeNetworkHookServer } from './webNetwork.js';
+
+export function resolveIosDerivedDataDir(
+  targetId: string,
+  targetPath: string,
+  opts?: { isMac?: boolean; homeDir?: string; tempDir?: string },
+): string {
+  const derivedKey = createHash('sha1')
+    .update(`${targetId}::${targetPath}`)
+    .digest('hex')
+    .slice(0, 16);
+  const isMac = opts?.isMac ?? IS_MAC;
+  const baseDir = isMac
+    ? join(opts?.homeDir ?? homedir(), 'Library', 'Caches', 'flunner-xcode-derived')
+    : join(opts?.tempDir ?? tmpdir(), 'flunner-xcode-derived');
+  return join(baseDir, `ios-${derivedKey}`);
+}
+
+export function isSourcePackagesCorruptionError(output: string): boolean {
+  if (!output) return false;
+  const mentionsSourcePackages = /SourcePackages/i.test(output);
+  const hasMissingOrCorruptDetail =
+    /(no such file|doesn't exist|does not exist|couldn['\u2019]t be opened|not a git repository|corrupt|invalid|damaged|missing|unable to read|failed to load|failed to clone|unexpectedly did not exist|could not resolve package dependencies)/i.test(
+      output,
+    );
+  if (mentionsSourcePackages && hasMissingOrCorruptDetail) return true;
+  if (/could not resolve package dependencies/i.test(output) && hasMissingOrCorruptDetail) return true;
+  if (
+    /workspace-state\.json/i.test(output) &&
+    /(couldn['\u2019]t be opened|no such file|corrupt|invalid|failed|error)/i.test(output)
+  ) {
+    return true;
+  }
+  return false;
+}
 
 const MAX_LOG_ENTRIES = 5000;
 
@@ -1830,17 +1864,7 @@ export class RunnerManager {
     }
 
     // 3. Build with xcodebuild
-    const releaseBuildLock = await this.acquirePlatformBuildLock(s, 'ios');
-    if (this.isStoppingOrStopped(s)) {
-      releaseBuildLock();
-      return;
-    }
-
-    const derivedKey = createHash('sha1')
-      .update(`${s.target.id}::${s.targetPath}`)
-      .digest('hex')
-      .slice(0, 16);
-    const derivedDir = join(tmpdir(), 'flunner-xcode-derived', `ios-${derivedKey}`);
+    const derivedDir = resolveIosDerivedDataDir(s.target.id, s.targetPath);
     mkdirSync(derivedDir, { recursive: true });
     const args: string[] = [];
     if (s.target.iosWorkspace) args.push('-workspace', s.target.iosWorkspace);
@@ -1858,38 +1882,70 @@ export class RunnerManager {
       ...(s.extraArgs || []),
     );
 
-    this.appendLog(s, `$ xcodebuild ${args.join(' ')}`, 'command');
+    const runXcodeBuild = async (): Promise<{ exitCode: number | null; output: string }> => {
+      const releaseBuildLock = await this.acquirePlatformBuildLock(s, 'ios');
+      if (this.isStoppingOrStopped(s)) {
+        releaseBuildLock();
+        return { exitCode: null, output: '' };
+      }
 
-    let exitCode: number | null = null;
-    try {
-      exitCode = await new Promise<number | null>((resolve) => {
-        const child = spawnCommand(xcodebuild, args, {
-          cwd: s.targetPath,
-          env: getEnhancedEnv(),
-          managedGroup: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
+      this.appendLog(s, `$ xcodebuild ${args.join(' ')}`, 'command');
+      const outputLines: string[] = [];
+
+      try {
+        const exitCode = await new Promise<number | null>((resolve) => {
+          const child = spawnCommand(xcodebuild, args, {
+            cwd: s.targetPath,
+            env: getEnhancedEnv(),
+            managedGroup: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          s.child = child;
+          const pipe = (b: Buffer, isErr: boolean) => {
+            for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
+              if (!line.trim()) continue;
+              outputLines.push(line);
+              if (outputLines.length > 500) outputLines.shift();
+              const { level } = classifyLogLine(line, isErr);
+              this.appendLog(s, line, level);
+            }
+          };
+          child.stdout?.on('data', (b) => pipe(b, false));
+          child.stderr?.on('data', (b) => pipe(b, true));
+          child.on('error', (err) => {
+            const msg = `xcodebuild spawn error: ${err.message}`;
+            outputLines.push(msg);
+            this.appendLog(s, msg, 'error');
+            resolve(1);
+          });
+          child.on('close', (code) => resolve(code));
         });
-        s.child = child;
-        const pipe = (b: Buffer, isErr: boolean) => {
-          for (const line of stripAnsi(b.toString('utf-8')).split(/\r?\n/)) {
-            if (!line.trim()) continue;
-            const { level } = classifyLogLine(line, isErr);
-            this.appendLog(s, line, level);
-          }
-        };
-        child.stdout?.on('data', (b) => pipe(b, false));
-        child.stderr?.on('data', (b) => pipe(b, true));
-        child.on('error', (err) => {
-          this.appendLog(s, `xcodebuild spawn error: ${err.message}`, 'error');
-          resolve(1);
-        });
-        child.on('close', (code) => resolve(code));
-      });
-    } finally {
-      releaseBuildLock();
+        return { exitCode, output: outputLines.join('\n') };
+      } finally {
+        releaseBuildLock();
+      }
+    };
+
+    let buildResult = await runXcodeBuild();
+    if (this.isStoppingOrStopped(s)) return;
+
+    const sourcePackagesDir = join(derivedDir, 'SourcePackages');
+    if (
+      buildResult.exitCode !== 0 &&
+      existsSync(sourcePackagesDir) &&
+      isSourcePackagesCorruptionError(buildResult.output)
+    ) {
+      this.appendLog(
+        s,
+        `Detected corrupted Xcode SourcePackages cache (${sourcePackagesDir}); cleaning and retrying xcodebuild...`,
+        'system',
+      );
+      rmSync(sourcePackagesDir, { recursive: true, force: true });
+      buildResult = await runXcodeBuild();
+      if (this.isStoppingOrStopped(s)) return;
     }
 
-    if (s.status === 'stopping' || s.status === 'stopped') return;
+    const exitCode = buildResult.exitCode;
     if (exitCode !== 0) {
       s.status = 'error';
       s.lastError = `xcodebuild failed (code=${exitCode})`;
